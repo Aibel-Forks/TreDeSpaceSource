@@ -408,6 +408,23 @@ pub struct MergedData {
     pub nodes: Vec<MergedNodeData>,
     /// `(id, name, parent_id)`; parent `0` marks a root (as in the JSON's `"*"`).
     pub hierarchy: Vec<(u32, String, u32)>,
+    /// Items that are copies of each other, with
+    /// [`crate::merge::MergeOptions::share_repeats`]; otherwise empty.
+    pub placements: Vec<ItemPlacement>,
+}
+
+/// Where a repeated item sits: `world = rotation · shape + translation`, in
+/// the axes and units of the merged positions, recentred like them. Only the
+/// motion from one copy to another is meaningful: a scale that all copies of a
+/// shape have in common is left out, and when all of them are mirrored
+/// `rotation` is mirrored too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemPlacement {
+    pub id: u32,
+    pub shape: u32,
+    /// Row-major.
+    pub rotation: [[f64; 3]; 3],
+    pub translation: [f64; 3],
 }
 
 #[derive(Default)]
@@ -423,6 +440,7 @@ pub struct MergedBuilder {
     /// spilled, so `recenter` can find the centre without reading it back
     spilled: bool,
     bounds: Option<([f64; 3], [f64; 3])>,
+    placements: Vec<ItemPlacement>,
 }
 
 struct MergedBucket {
@@ -448,6 +466,11 @@ struct SpillChunk {
 impl MergedBuilder {
     pub fn add_hierarchy(&mut self, id: u32, name: &str, parent: u32) {
         self.hierarchy.push((id, name.to_string(), parent));
+    }
+
+    /// Record that item `id` is a copy of a shape other items use too.
+    pub(crate) fn add_placement(&mut self, placement: ItemPlacement) {
+        self.placements.push(placement);
     }
 
     /// Index of the bucket for `color`, creating it on first sight.
@@ -557,6 +580,7 @@ impl MergedBuilder {
         Ok(MergedData {
             nodes,
             hierarchy: self.hierarchy,
+            placements: self.placements,
         })
     }
 
@@ -621,6 +645,11 @@ impl MergedBuilder {
         for b in &mut self.buckets {
             b.mesh.translate_by_neg(c);
         }
+        for p in &mut self.placements {
+            for (t, c) in p.translation.iter_mut().zip([c.x, c.y, c.z]) {
+                *t -= c;
+            }
+        }
         self.translation = Some(c);
     }
 
@@ -666,6 +695,7 @@ impl MergedBuilder {
         MergedData {
             nodes,
             hierarchy: self.hierarchy,
+            placements: self.placements,
         }
     }
 

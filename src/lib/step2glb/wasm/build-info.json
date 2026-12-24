@@ -1,6 +1,6 @@
 {
-  "sources": "0e17f7e3ea311c29939c3edbf5d942a5523ed64f01a6822e12fc0f56c8d5c4ff",
-  "wasm": "a87e2b4701db7cab747f7276411962065406694fe30cde486f9d68faa5e2036f",
+  "sources": "8d300731372074c8043fedc66f45f915aa2b12a2f9ac68cbf452f0ab1406032c",
+  "wasm": "d99b5e5d3a0cde3372048b69eb8156523b299846d72b7c33481ec90a45a27517",
   "crates": [
     "cad-format",
     "cooker-core",

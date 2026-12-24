@@ -14,6 +14,8 @@ export interface StepOptions {
   /** Tessellation sub-workers (0 = tessellate in the coordinator). Each one
    *  holds its own copy of the file index, so more = faster but more memory. */
   workers: number;
+  /** Store the triangles of repeated items once (CADM v10). */
+  shareRepeats: boolean;
 }
 
 /** Pipeline stage of a progress tick (the wasm's `Phase` codes). */

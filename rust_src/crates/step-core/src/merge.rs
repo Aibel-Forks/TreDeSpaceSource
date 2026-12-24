@@ -19,6 +19,7 @@ use crate::glb::MergedBuilder;
 use crate::hierarchy::Assembly;
 use crate::io::{read_all_at, SlotReader, TempHandle};
 use crate::mesh::MeshSet;
+use crate::repeats::Repeats;
 use crate::tessellate::{self, Ctx, TessStats};
 
 /// Standalone solid types used when a file has no product structure.
@@ -53,6 +54,9 @@ pub struct MergeOptions {
     /// standalone meshopt simplification `(threshold, target_error)` that
     /// keeps normals; ignored when `cleanup` is set (cleanup includes it)
     pub simplify: Option<(f32, f32)>,
+    /// record which items are copies of each other
+    /// ([`crate::glb::MergedData::placements`])
+    pub share_repeats: bool,
 }
 
 /// Parameters mirroring rvm_parser_glb's cleanup options (same defaults).
@@ -141,6 +145,7 @@ pub fn build(
         budget: INSTANCE_BUDGET,
         mode,
         hot: HotMeshes::default(),
+        repeats: opts.share_repeats.then(Repeats::default),
     };
 
     for &root in &asm.roots {
@@ -385,6 +390,8 @@ struct Walk<'a, 'b, 'm> {
     mode: MergeMode<'m>,
     /// decoded meshes of recently placed multi-instance products
     hot: HotMeshes,
+    /// the shapes met so far, when copies are to be recorded
+    repeats: Option<Repeats>,
 }
 
 impl Walk<'_, '_, '_> {
@@ -397,6 +404,9 @@ impl Walk<'_, '_, '_> {
         self.next_id += 1;
         self.out.add_hierarchy(id, name, parent);
         if let Some(mut set) = self.pd_mesh(pd) {
+            if let Some(repeats) = &mut self.repeats {
+                repeats.meet(pd, &set, &world);
+            }
             set.transform(&world);
             self.emit_set(id, name, &set);
         }
@@ -414,7 +424,7 @@ impl Walk<'_, '_, '_> {
     /// shared across colors.
     fn emit_set(&mut self, id: u32, name: &str, set: &MeshSet) {
         let mut first = true;
-        for (color, mesh) in &set.parts {
+        for (part, (color, mesh)) in set.parts.iter().enumerate() {
             // wireframe (line) geometry is not part of the merged triangle layout
             if mesh.is_empty() || mesh.lines {
                 continue;
@@ -428,6 +438,9 @@ impl Walk<'_, '_, '_> {
                 self.out.add_hierarchy(c, name, id);
                 c
             };
+            if let Some(placement) = self.repeats.as_ref().and_then(|r| r.placement(part, did)) {
+                self.out.add_placement(placement);
+            }
             let Walk { out, mode, .. } = self;
             match mode {
                 MergeMode::InRam => out.add_bucket(did, *color, mesh),

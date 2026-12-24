@@ -1026,9 +1026,12 @@ dependencies = [
 name = "nwd-wasm"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "cad-format",
  "console_error_panic_hook",
  "cooker-core",
  "js-sys",
+ "meshopt 0.7.0",
  "nwd-core",
  "serde",
  "serde_json",
@@ -1523,8 +1526,11 @@ dependencies = [
 name = "step-wasm"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "cad-format",
  "console_error_panic_hook",
  "cooker-core",
+ "meshopt 0.7.0",
  "step-core",
  "wasm-bindgen",
 ]

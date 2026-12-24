@@ -1130,6 +1130,10 @@ pub struct ConvertOptions {
     /// Unit factor for everything positional in the output (vertices,
     /// placements, the report / status-file bounds). Default: automatic.
     pub unit_scale: UnitScale,
+    /// Tell the cook hook which items are copies of each other
+    /// ([`crate::glb::MergedData::placements`]). Only the cooked paths look at
+    /// it. Off by default.
+    pub share_repeats: bool,
 }
 
 impl Default for ConvertOptions {
@@ -1145,6 +1149,7 @@ impl Default for ConvertOptions {
             meshopt_target_error: 0.0,
             part_colors: false,
             unit_scale: UnitScale::Auto,
+            share_repeats: false,
         }
     }
 }
@@ -1226,6 +1231,7 @@ impl ConvertOptions {
             meshopt_threshold: self.meshopt_threshold,
             meshopt_target_error: self.meshopt_target_error,
             unit_scale,
+            share_repeats: self.share_repeats,
         }
     }
 }

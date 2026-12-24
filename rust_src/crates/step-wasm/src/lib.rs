@@ -176,6 +176,7 @@ fn viewer_options(
     y_up: bool,
     keep_normals: bool,
     cleanup: bool,
+    share_repeats: bool,
 ) -> ConvertOptions {
     ConvertOptions {
         deflection_mm,
@@ -184,6 +185,7 @@ fn viewer_options(
         drop_normals: !keep_normals,
         cleanup,
         merged: true,
+        share_repeats,
         ..ConvertOptions::default()
     }
 }
@@ -204,6 +206,8 @@ pub struct StepSession {
 impl StepSession {
     /// Index the input (`Io.read` by range; `Io.progress` phase 0 = bytes
     /// scanned), resolve units, build the colour map and assembly.
+    /// `share_repeats` makes `finish` store the triangles of items that are
+    /// copies of each other once (`.tdp` format v10).
     #[wasm_bindgen(constructor)]
     pub fn new(
         io: Io,
@@ -212,8 +216,16 @@ impl StepSession {
         y_up: bool,
         keep_normals: bool,
         cleanup: bool,
+        share_repeats: bool,
     ) -> Result<StepSession, JsValue> {
-        let opts = viewer_options(deflection_mm, max_angle_deg, y_up, keep_normals, cleanup);
+        let opts = viewer_options(
+            deflection_mm,
+            max_angle_deg,
+            y_up,
+            keep_normals,
+            cleanup,
+            share_repeats,
+        );
         let io = JsIo(io);
         let input: Box<dyn InputHandle> = Box::new(CachedInput::new(Box::new(io.dup())));
         let prepared = convert::prepare(input, &opts, &io).map_err(js_err)?;
@@ -240,7 +252,14 @@ impl StepSession {
         keep_normals: bool,
         cleanup: bool,
     ) -> Result<StepSession, JsValue> {
-        let opts = viewer_options(deflection_mm, max_angle_deg, y_up, keep_normals, cleanup);
+        let opts = viewer_options(
+            deflection_mm,
+            max_angle_deg,
+            y_up,
+            keep_normals,
+            cleanup,
+            false,
+        );
         let io = JsIo(io);
         let input: Box<dyn InputHandle> = Box::new(CachedInput::new(Box::new(io.dup())));
         let index = JsIndex(io.0.clone().unchecked_into());
@@ -536,7 +555,14 @@ pub fn convert_step_to_tdp(
     coarsen: bool,
     progress: &Progress,
 ) -> Result<CookedResult, JsValue> {
-    let opts = viewer_options(deflection_mm, max_angle_deg, y_up, keep_normals, cleanup);
+    let opts = viewer_options(
+        deflection_mm,
+        max_angle_deg,
+        y_up,
+        keep_normals,
+        cleanup,
+        false,
+    );
     let coarse_out: std::cell::RefCell<Option<Vec<u8>>> = std::cell::RefCell::new(None);
     let mut out = MemSink::default();
     let mut tmp = MemTemp::default();
@@ -634,7 +660,7 @@ mod cxx_alloc {
 /// Bridge the converter's in-memory merged export to the cooker's input, so a
 /// model can be cooked to `.tdp` without ever serialising a GLB.
 ///
-/// The only transform is the axis flip: the merged build works in glTF space
+/// The only transform is the axis flip, of positions and of placements: the merged build works in glTF space
 /// (Y-up), the cooker wants Z-up, and this applies the same `[x, -z, y]` the
 /// cooker applies when reading a GLB — so both paths cook identical bytes.
 pub fn to_cooker_model(merged: step_core::glb::MergedData) -> cooker_core::MergedModel {
@@ -665,10 +691,24 @@ pub fn to_cooker_model(merged: step_core::glb::MergedData) -> cooker_core::Merge
             parent_id: (parent != 0).then_some(parent),
         })
         .collect();
+    let placements = merged
+        .placements
+        .into_iter()
+        .map(|p| {
+            let [x, y, z] = p.rotation;
+            let [tx, ty, tz] = p.translation;
+            cooker_core::MergedPlacement {
+                id: p.id,
+                shape: p.shape,
+                rotation: [x, z.map(|v| -v), y],
+                translation: [tx, -tz, ty],
+            }
+        })
+        .collect();
     cooker_core::MergedModel {
         nodes,
         hierarchy,
-        placements: Vec::new(),
+        placements,
     }
 }
 

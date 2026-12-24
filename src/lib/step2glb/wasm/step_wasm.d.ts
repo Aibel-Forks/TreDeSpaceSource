@@ -82,8 +82,10 @@ export class StepSession {
     /**
      * Index the input (`Io.read` by range; `Io.progress` phase 0 = bytes
      * scanned), resolve units, build the colour map and assembly.
+     * `share_repeats` makes `finish` store the triangles of items that are
+     * copies of each other once (`.tdp` format v10).
      */
-    constructor(io: any, deflection_mm: number, max_angle_deg: number, y_up: boolean, keep_normals: boolean, cleanup: boolean);
+    constructor(io: any, deflection_mm: number, max_angle_deg: number, y_up: boolean, keep_normals: boolean, cleanup: boolean, share_repeats: boolean);
     productCount(): number;
     /**
      * This worker's tessellation tally, for the coordinator's report.
@@ -147,7 +149,7 @@ export interface InitOutput {
     readonly stepsession_fromIndexFile: (a: any, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly stepsession_jobKind: (a: number) => number;
     readonly stepsession_jobs: (a: number) => [number, number];
-    readonly stepsession_new: (a: any, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly stepsession_new: (a: any, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly stepsession_productCount: (a: number) => number;
     readonly stepsession_statsWire: (a: number) => [number, number];
     readonly stepsession_tessellate: (a: number, b: number, c: number) => [number, number, number, number];

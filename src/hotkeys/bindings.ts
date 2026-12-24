@@ -2698,6 +2698,14 @@ export const HOTKEYS: HotkeyDef[] = [
     run: () => assetsActions.setStepOptions({ cleanup: !assetsState.get().step.cleanup }),
   },
   {
+    id: 'assets.step.shareRepeats',
+    category: 'Home',
+    label: 'STEP import: share repeated parts',
+    defaultKeys: 'ALT 1143',
+    description: 'Toggle: store the triangles of identical items once (experimental)',
+    run: () => assetsActions.setStepOptions({ shareRepeats: !assetsState.get().step.shareRepeats }),
+  },
+  {
     id: 'assets.pool.inc',
     category: 'Home',
     label: 'Assets pool +',

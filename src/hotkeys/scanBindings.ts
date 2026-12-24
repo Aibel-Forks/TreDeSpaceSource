@@ -296,6 +296,14 @@ export const SCAN_HOTKEYS: HotkeyDef[] = [
     run: () => assetsActions.setNwdOptions({ units: nextNwdUnits(assetsState.get().nwd.units) }),
   },
   {
+    id: 'assets.nwd.shareRepeats',
+    category: 'Home',
+    label: 'NWD import: share repeated parts',
+    defaultKeys: 'ALT 1794',
+    description: 'Toggle: store the triangles of identical items once (experimental)',
+    run: () => assetsActions.setNwdOptions({ shareRepeats: !assetsState.get().nwd.shareRepeats }),
+  },
+  {
     id: 'assets.nwd.fullFingerprint',
     category: 'Home',
     label: 'NWD import: full fingerprint',

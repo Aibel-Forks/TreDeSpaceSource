@@ -14,6 +14,7 @@ pub mod merge;
 pub mod mesh;
 pub mod model;
 pub mod progress;
+mod repeats;
 pub mod step;
 pub mod styles;
 pub mod tessellate;

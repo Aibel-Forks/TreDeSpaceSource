@@ -204,6 +204,7 @@ fn main() -> ExitCode {
         meshopt_target_error: cli.meshopt_target_error,
         part_colors: cli.part_colors,
         unit_scale: cli.units,
+        share_repeats: false,
     };
     let diagnostic =
         cli.dump.is_some() || cli.names || cli.tree || cli.tree_md || cli.props || cli.inspect;

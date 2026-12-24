@@ -44,6 +44,12 @@ export class Options {
      */
     shards: number;
     /**
+     * Store the triangles of items that are copies of each other once
+     * (`.tdp` format v10). Off by default. Only [`convert_streaming_tdp`]
+     * looks at it.
+     */
+    share_repeats: boolean;
+    /**
      * Unit factor, model units → metres. `0.0` (the default) = automatic:
      * the unit the file's trailers store (metres, centimetres, feet …),
      * else 0.3048 for a Revit-loader file, otherwise 1. Any
@@ -89,6 +95,7 @@ export interface InitOutput {
     readonly __wbg_get_options_mode: (a: number) => number;
     readonly __wbg_get_options_shard: (a: number) => number;
     readonly __wbg_get_options_shards: (a: number) => number;
+    readonly __wbg_get_options_share_repeats: (a: number) => number;
     readonly __wbg_get_options_unit_scale: (a: number) => number;
     readonly __wbg_options_free: (a: number, b: number) => void;
     readonly __wbg_set_options_cleanup_position: (a: number, b: number) => void;
@@ -102,6 +109,7 @@ export interface InitOutput {
     readonly __wbg_set_options_mode: (a: number, b: number) => void;
     readonly __wbg_set_options_shard: (a: number, b: number) => void;
     readonly __wbg_set_options_shards: (a: number, b: number) => void;
+    readonly __wbg_set_options_share_repeats: (a: number, b: number) => void;
     readonly __wbg_set_options_unit_scale: (a: number, b: number) => void;
     readonly convert_streaming: (a: any, b: number, c: number, d: number) => [number, number, number, number];
     readonly convert_streaming_tdp: (a: any, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];

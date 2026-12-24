@@ -478,6 +478,7 @@ fn main() {
                 target_error: simplify_target_error(&args),
             }),
             simplify: simplify_only(&args),
+            share_repeats: false,
         };
         let t1 = Instant::now();
         let (merged, unique) = merge::build(

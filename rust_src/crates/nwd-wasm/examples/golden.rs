@@ -4,7 +4,7 @@
 //! `<set>/<input stem>/<NNNN-name> <bytes> <fnv64>` — on stdout, and the
 //! peak live heap and time per input on stderr. Nothing is written to disk.
 //!
-//! `cargo run --release -p nwd-wasm --example golden -- <set> [--lines] <file.nwd>...`
+//! `cargo run --release -p nwd-wasm --example golden -- <set> [--lines] [--share] <file.nwd>...`
 //! `… -- --hash-dir <dir>` prints the same lines for a folder of files
 //! written by an earlier version of this tool (`<dir>/<set>/<stem>/<file>`).
 
@@ -122,7 +122,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let set = args
         .next()
-        .expect("usage: golden <set> [--lines] <file>... | --hash-dir <dir>");
+        .expect("usage: golden <set> [--lines] [--share] <file>... | --hash-dir <dir>");
     if set == "--hash-dir" {
         hash_dir(Path::new(&args.next().expect("--hash-dir <dir>")));
         return;
@@ -136,6 +136,10 @@ fn main() {
                 cleanup_precision: 3,
                 ..ConvertOptions::default()
             };
+            continue;
+        }
+        if a == "--share" {
+            opts.share_repeats = true;
             continue;
         }
         run(Path::new(&a), &set, &opts);

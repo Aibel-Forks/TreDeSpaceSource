@@ -48,6 +48,9 @@ pub struct ConvertOptions {
     /// merged output (one node/mesh per color, baked to world space) vs the
     /// hierarchical per-part node tree with instance transforms.
     pub merged: bool,
+    /// tell the cook hook which items are copies of each other
+    /// ([`glb::MergedData::placements`]); only the cooked path looks at it
+    pub share_repeats: bool,
     /// glTF `asset.generator` string
     pub generator: String,
 }
@@ -63,6 +66,7 @@ impl Default for ConvertOptions {
             drop_normals: true,
             cleanup: false,
             merged: true,
+            share_repeats: false,
             generator: concat!("step2glb-core ", env!("CARGO_PKG_VERSION")).to_string(),
         }
     }
@@ -405,6 +409,7 @@ impl Prepared {
                 target_error: 0.0,
             }),
             simplify: None,
+            share_repeats: self.opts.share_repeats,
         }
     }
 

@@ -235,15 +235,18 @@ export class StepSession {
     /**
      * Index the input (`Io.read` by range; `Io.progress` phase 0 = bytes
      * scanned), resolve units, build the colour map and assembly.
+     * `share_repeats` makes `finish` store the triangles of items that are
+     * copies of each other once (`.tdp` format v10).
      * @param {any} io
      * @param {number} deflection_mm
      * @param {number} max_angle_deg
      * @param {boolean} y_up
      * @param {boolean} keep_normals
      * @param {boolean} cleanup
+     * @param {boolean} share_repeats
      */
-    constructor(io, deflection_mm, max_angle_deg, y_up, keep_normals, cleanup) {
-        const ret = wasm.stepsession_new(io, deflection_mm, max_angle_deg, y_up, keep_normals, cleanup);
+    constructor(io, deflection_mm, max_angle_deg, y_up, keep_normals, cleanup, share_repeats) {
+        const ret = wasm.stepsession_new(io, deflection_mm, max_angle_deg, y_up, keep_normals, cleanup, share_repeats);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }

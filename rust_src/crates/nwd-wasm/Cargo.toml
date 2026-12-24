@@ -23,6 +23,12 @@ serde.workspace = true
 serde_json.workspace = true
 console_error_panic_hook = "0.1"
 
+[dev-dependencies]
+# tests/share_repeats.rs reads the cooked file back
+cad-format = { path = "../cad-format" }
+meshopt = { path = "../meshopt" }
+bytemuck.workspace = true
+
 [package.metadata.wasm-pack.profile.release]
 # no binaryen download in the sandbox; LTO already trims the module
 wasm-opt = false

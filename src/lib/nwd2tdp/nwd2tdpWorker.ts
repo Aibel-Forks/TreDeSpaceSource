@@ -44,6 +44,8 @@ export interface NwdOptions {
   simplifyError: number;
   /** What the file's coordinates are in (the output is metres). */
   units: NwdUnits;
+  /** Store the triangles of repeated items once (CADM v10). */
+  shareRepeats: boolean;
 }
 
 /** Cooked files written to OPFS temp/nwd-import/ — `<name>.tdp` and its
@@ -132,6 +134,7 @@ const api = {
     o.meshopt_threshold = meshopt.threshold;
     o.meshopt_target_error = meshopt.targetError;
     o.unit_scale = nwdUnitScale(opts.units);
+    o.share_repeats = opts.shareRepeats;
     o.max_model_triangles = NWD_MODEL_TRIANGLES;
     o.shard = shard.index;
     o.shards = shard.count;

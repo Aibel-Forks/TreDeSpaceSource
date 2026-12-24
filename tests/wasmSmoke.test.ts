@@ -41,6 +41,8 @@ type Cooked = Readonly<{ full: Uint8Array; coarse: Uint8Array | undefined }>;
 const ROOT = resolve(import.meta.dirname, '..');
 const RVM_SAMPLE = 'convertSamples/rvm/HA-PIPE.RVM';
 const STEP_SAMPLE = 'rust_src/crates/step-core/tests/fixtures/colored.step';
+/** An assembly whose parts are placed several times. */
+const STEP_ASSEMBLY_SAMPLE = 'rust_src/crates/step-core/tests/fixtures/as1_pe_203.stp';
 const IFC_SAMPLE = 'tests/fixtures/box.ifc';
 const NWD_SAMPLE = 'convertSamples/nwd/aps-params-test-desks/params_test_desks.nwd';
 
@@ -68,6 +70,7 @@ function createMemIo(input: Uint8Array): MemIo {
   const files = new Map<string, Uint8Array>();
   const names: string[] = [];
   let spill = new Uint8Array(0);
+  let spillLength = 0;
   const append = (name: string, bytes: Uint8Array) => {
     const prev = files.get(name) ?? new Uint8Array(0);
     const next = new Uint8Array(prev.length + bytes.length);
@@ -93,9 +96,10 @@ function createMemIo(input: Uint8Array): MemIo {
         spill = grown;
       }
       spill.set(bytes, offset);
+      spillLength = Math.max(spillLength, offset + bytes.length);
     },
     readTemp: (offset: number, len: number) => spill.slice(offset, offset + len),
-    tempLen: () => spill.length,
+    tempLen: () => spillLength,
     readSlot: () => {
       throw new Error('no sub-workers in the smoke test');
     },
@@ -259,6 +263,20 @@ describe('committed wasm: Navisworks options', () => {
     }
     expect(size(simplified)).toBeLessThan(size(kept));
   });
+
+  it('stores repeated items once when asked (CADM v10)', async () => {
+    const mem = createMemIo(read(NWD_SAMPLE));
+    const o = new nwdWasm.Options();
+    o.share_repeats = true;
+    nwdWasm.convert_streaming_tdp(mem.io, o, 'params_test_desks.nwd', COMPUTE_NORMALS, COARSEN);
+    o.free();
+    const cooked = [...mem.files].filter(([name]) => /\.tdp$/i.test(name));
+    expect(cooked).toHaveLength(2);
+    for (const [name, bytes] of cooked) {
+      const model = await parseModel(name, toArrayBuffer(bytes));
+      expect(model.shared?.item.length, name).toBe(model.itemCount);
+    }
+  });
 });
 
 describe('committed wasm: laser scans', () => {
@@ -279,7 +297,7 @@ describe('committed wasm: STEP', () => {
   it('cooks the session path (the import path) to the same bytes as the in-RAM path and the cooker', async () => {
     const step = read(STEP_SAMPLE);
     const { io, files } = createMemIo(step);
-    const session = new stepWasm.StepSession(io, STEP_DEFLECTION_MM, STEP_MAX_ANGLE_DEG, true, false, true);
+    const session = new stepWasm.StepSession(io, STEP_DEFLECTION_MM, STEP_MAX_ANGLE_DEG, true, false, true, false);
     session.finish(
       new Uint32Array(),
       new Uint32Array(),
@@ -316,6 +334,19 @@ describe('committed wasm: STEP', () => {
     await expectParses('colored.tdp', direct);
     await expectParses('colored.coarse.tdp', files.get('colored.coarse.tdp'));
     expect({ colored: md5(viaRam.full) }).toMatchSnapshot();
+  });
+
+  it('stores repeated items once when asked (CADM v10)', async () => {
+    const { io, files } = createMemIo(read(STEP_ASSEMBLY_SAMPLE));
+    const session = new stepWasm.StepSession(io, STEP_DEFLECTION_MM, STEP_MAX_ANGLE_DEG, true, false, true, true);
+    const none = new Uint32Array();
+    session.finish(none, none, new Float64Array(), none, '', 'as1.tdp', COARSEN, COMPUTE_NORMALS);
+    session.free();
+    for (const name of ['as1.tdp', 'as1.coarse.tdp']) {
+      const model = await parseModel(name, toArrayBuffer(files.get(name) ?? new Uint8Array(0)));
+      expect(model.itemCount).toBe(18);
+      expect(model.shared?.item.length, name).toBe(16);
+    }
   });
 });
 

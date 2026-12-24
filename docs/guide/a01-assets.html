@@ -357,6 +357,7 @@
             <li><b>Max angle</b> — the largest bend between two segments of a curve, in degrees (default 25). Smaller = smoother.</li>
             <li><b>Workers</b> — how many helpers share the work (0–5). The default is as many as the computer has processor cores to spare, up to 5. More is faster but uses more memory: each helper keeps its own copy of the file's index, about 0.3 GB per GB of STEP.</li>
             <li><b>Cleanup (weld positions)</b> — joins duplicate corner points (on by default). Matches how the app shades models.</li>
+            <li><b>Share repeated parts (experimental)</b> (<kbd>ALT 1143</kbd>) — store the triangles of identical items once instead of per item. The model looks and behaves the same but needs less GPU memory and disk space. Off by default. Older versions of the viewer cannot open files made this way.</li>
           </ol>
           <p class="note">
             The STEP reader is new and may misread some parts. For a file of 200 MB or more the section warns you: the
@@ -371,6 +372,7 @@
             <li><b>Include lines</b> (<kbd>ALT 1726</kbd>) — also import construction and datum lines, drawn as thin crosses. Ticked, a <b>Line width</b> box appears.</li>
             <li><b>Cleanup (weld positions)</b> (<kbd>ALT 1729</kbd>) — joins corner points that share a position: smaller files, cleaner edges. <b>Precision</b> is the number of decimals they must agree to (2, the default, = within 0.01 model units: 1 cm in a metre model; 3 = 1 mm). Fewer decimals weld more and can remove small parts.</li>
             <li><b>Simplify</b> (<kbd>ALT 1758</kbd>) — off by default: removes triangles the shape does not need, after the cleanup; a part's open edges stay where they are, so it does not open gaps to the parts next to it. Ticked, two boxes appear. <b>Keep</b> (<kbd>ALT 1759</kbd> / <kbd>ALT 1760</kbd>) is the lowest share of a part's triangles that may be left (75 % removes at most a quarter). <b>Max error</b> (<kbd>ALT 1761</kbd> / <kbd>ALT 1762</kbd>) is how far the surface may move, as a percentage of each part's size. At 0, the default, only triangles that change nothing go, which is little; raise it (try 0.1) for smaller files, and lower it again if round parts turn angular.</li>
+            <li><b>Share repeated parts (experimental)</b> (<kbd>ALT 1794</kbd>) — store the triangles of identical items once instead of per item. The model looks and behaves the same but needs less GPU memory and disk space. Off by default. Older versions of the viewer cannot open files made this way.</li>
             <li><b>Full fingerprint</b> (<kbd>ALT 1749</kbd>) — read the whole file when checking whether it was imported before. Off (default), only its size, start and end are compared.</li>
             <li><b>Import</b> (<kbd>ALT 1719</kbd>) — start.</li>
           </ol>

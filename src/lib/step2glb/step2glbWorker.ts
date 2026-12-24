@@ -233,7 +233,15 @@ const api = {
     };
     let session: StepSession | null = null;
     try {
-      session = new StepSession(io, opts.deflectionMm, opts.maxAngleDeg, true, false, opts.cleanup);
+      session = new StepSession(
+        io,
+        opts.deflectionMm,
+        opts.maxAngleDeg,
+        true, // y_up
+        false, // keep_normals
+        opts.cleanup,
+        opts.shareRepeats,
+      );
       const jobs = session.jobs();
       const faceTotal = session.faceCount();
       let table = emptyTable();

@@ -104,6 +104,16 @@ export class Options {
         return ret >>> 0;
     }
     /**
+     * Store the triangles of items that are copies of each other once
+     * (`.tdp` format v10). Off by default. Only [`convert_streaming_tdp`]
+     * looks at it.
+     * @returns {boolean}
+     */
+    get share_repeats() {
+        const ret = wasm.__wbg_get_options_share_repeats(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * Unit factor, model units → metres. `0.0` (the default) = automatic:
      * the unit the file's trailers store (metres, centimetres, feet …),
      * else 0.3048 for a Revit-loader file, otherwise 1. Any
@@ -198,6 +208,15 @@ export class Options {
      */
     set shards(arg0) {
         wasm.__wbg_set_options_shards(this.__wbg_ptr, arg0);
+    }
+    /**
+     * Store the triangles of items that are copies of each other once
+     * (`.tdp` format v10). Off by default. Only [`convert_streaming_tdp`]
+     * looks at it.
+     * @param {boolean} arg0
+     */
+    set share_repeats(arg0) {
+        wasm.__wbg_set_options_share_repeats(this.__wbg_ptr, arg0);
     }
     /**
      * Unit factor, model units → metres. `0.0` (the default) = automatic:

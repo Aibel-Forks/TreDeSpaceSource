@@ -1445,6 +1445,7 @@ fn build_merged_with(
         drop_normals: false,
         cleanup,
         simplify: None,
+        share_repeats: false,
     };
     let (merged, _unique) =
         merge::build(&cx, &asm, opts, &mut stats, &mut |_| {}, MergeMode::InRam);
@@ -1594,6 +1595,7 @@ fn merged_without_rotation_keeps_z_up() {
         drop_normals: false,
         cleanup: None,
         simplify: None,
+        share_repeats: false,
     };
     let (merged, _) = merge::build(&cx, &asm, opts, &mut stats, &mut |_| {}, MergeMode::InRam);
     let json = glb_json(&merged.write("test"));

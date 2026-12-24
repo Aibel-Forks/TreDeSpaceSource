@@ -193,6 +193,8 @@ export interface NwdImportOptions {
    *  file. Files the per-root path does not take use one worker whatever
    *  this says. */
   workers: number;
+  /** Store the triangles of repeated items once (CADM v10, experimental). */
+  shareRepeats: boolean;
 }
 
 export interface ScanImportOptions {
@@ -221,6 +223,8 @@ export interface StepImportOptions {
    *  machine can spare, up to 5). Each holds its own copy of the file index:
    *  more = faster, but more memory. */
   workers: number;
+  /** Store the triangles of repeated items once (CADM v10, experimental). */
+  shareRepeats: boolean;
 }
 
 export const assetsState = createStore<AssetsState>({
@@ -239,7 +243,7 @@ export const assetsState = createStore<AssetsState>({
   extraFolders: {},
   rvm: { level: 0, tolerance: 0.01, includeLines: false, lineWidth: 0.005, alignElements: false, shareRepeats: false },
   ifc: { split: 'none', quality: 'medium', spaces: 'skip', openings: 'skip', recenter: false },
-  step: { deflectionMm: 1.0, maxAngleDeg: 25.0, cleanup: true, workers: stepWorkerDefault() },
+  step: { deflectionMm: 1.0, maxAngleDeg: 25.0, cleanup: true, workers: stepWorkerDefault(), shareRepeats: false },
   nwd: {
     normals: false,
     includeLines: false,
@@ -252,6 +256,7 @@ export const assetsState = createStore<AssetsState>({
     fullFingerprint: false,
     units: 'auto',
     workers: nwdWorkerDefault(),
+    shareRepeats: false,
   },
   scan: {
     panoramas: true,

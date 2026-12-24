@@ -12,6 +12,8 @@
 
 use std::sync::Arc;
 
+use crate::repeats::{ItemPlacement, Repeats};
+
 /// A part's world-space positions. Most placements are INSTANCES of a shared
 /// geometry-record prototype at a translation — storing the prototype once
 /// (`Arc`) and materializing points only while writing keeps large models
@@ -209,6 +211,9 @@ pub struct GlbOptions {
     /// returned bounds all work in OUTPUT units. `1.0` leaves the points
     /// untouched (bit-exact with the unscaled writer).
     pub unit_scale: f32,
+    /// Find items that are copies of each other and weld them alike — see
+    /// [`MergedData::placements`]. Only [`build_merged`] looks at it.
+    pub share_repeats: bool,
 }
 
 impl Default for GlbOptions {
@@ -220,6 +225,7 @@ impl Default for GlbOptions {
             meshopt_threshold: 0.75,
             meshopt_target_error: 0.0,
             unit_scale: 1.0,
+            share_repeats: false,
         }
     }
 }
@@ -249,6 +255,8 @@ struct Weld {
     /// Open-addressing table: 0 = empty, else (welded vertex index + 1).
     slots: Vec<u32>,
     keys: Vec<[i64; 3]>,
+    /// The point each welded vertex was taken from.
+    kept: Vec<u32>,
     idx: Vec<u32>,
 }
 
@@ -261,6 +269,57 @@ fn weld_hash(k: &[i64; 3]) -> usize {
     h = (h.rotate_left(23) ^ (k[1] as u64)).wrapping_mul(M);
     h = (h.rotate_left(23) ^ (k[2] as u64)).wrapping_mul(M);
     (h ^ (h >> 29)) as usize
+}
+
+/// A part's points in output units.
+fn materialize(part: &MeshPart, o: &GlbOptions, pts: &mut Vec<[f32; 3]>) {
+    pts.clear();
+    part.positions.extend_points(pts);
+    if o.unit_scale != 1.0 {
+        for p in pts.iter_mut() {
+            *p = p.map(|v| v * o.unit_scale);
+        }
+    }
+}
+
+/// Which of a part's points and triangles are left after the weld and the
+/// simplifier. Applied to another placement of the same geometry it gives that
+/// placement the very same triangles.
+pub(crate) struct PartTopology {
+    kept: Vec<u32>,
+    indices: Vec<u32>,
+}
+
+impl PartTopology {
+    pub(crate) fn of(part: &MeshPart, o: &GlbOptions) -> PartTopology {
+        let mut w = Weld::default();
+        let (mut pos, mut indices) = (Vec::new(), Vec::new());
+        finalize_append(part, o, &mut w, &mut pos, &mut indices, None);
+        PartTopology {
+            kept: w.kept,
+            indices,
+        }
+    }
+
+    pub(crate) fn index_count(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// [`finalize_append`] with the weld and the simplifier already decided.
+    fn append(
+        &self,
+        part: &MeshPart,
+        o: &GlbOptions,
+        w: &mut Weld,
+        pos: &mut Vec<[f32; 3]>,
+        idx: &mut Vec<u32>,
+    ) -> usize {
+        materialize(part, o, &mut w.pts);
+        let base = pos.len() as u32;
+        pos.extend(self.kept.iter().map(|&i| w.pts[i as usize]));
+        idx.extend(self.indices.iter().map(|&i| i + base));
+        self.indices.len()
+    }
 }
 
 /// Materialize a part's final geometry and APPEND it to `pos` / `idx`
@@ -280,13 +339,8 @@ fn finalize_append(
     idx: &mut Vec<u32>,
     norm: Option<&mut Vec<[f32; 3]>>,
 ) -> usize {
-    w.pts.clear();
-    part.positions.extend_points(&mut w.pts);
-    if o.unit_scale != 1.0 {
-        for p in w.pts.iter_mut() {
-            *p = p.map(|v| v * o.unit_scale);
-        }
-    }
+    materialize(part, o, &mut w.pts);
+    w.kept.clear();
     w.idx.clear();
     let p0 = pos.len();
     if o.cleanup_position && !w.pts.is_empty() {
@@ -297,7 +351,7 @@ fn finalize_append(
         w.slots.resize(cap, 0);
         w.keys.clear();
         w.remap.clear();
-        for p in &w.pts {
+        for (i, p) in w.pts.iter().enumerate() {
             let k = [
                 (p[0] * scale).round() as i64,
                 (p[1] * scale).round() as i64,
@@ -309,6 +363,7 @@ fn finalize_append(
                 if slot == 0 {
                     w.keys.push(k);
                     pos.push(*p);
+                    w.kept.push(i as u32);
                     w.slots[h] = w.keys.len() as u32;
                     break w.keys.len() as u32 - 1;
                 }
@@ -336,6 +391,7 @@ fn finalize_append(
         }
     } else {
         pos.extend_from_slice(&w.pts);
+        w.kept.extend(0..w.pts.len() as u32);
         w.idx.extend_from_slice(&part.indices);
     }
     #[cfg(feature = "optimize")]
@@ -1040,10 +1096,12 @@ struct MergedBatch {
 
 /// Weld, simplify and append every part of `batch` — the shared geometry
 /// step of the merged GLB writer and of [`build_merged`], so both produce
-/// the same vertices and indices.
+/// the same vertices and indices. `repeats` says which parts are welded like
+/// their copies.
 fn finalize_batch(
     parts: &[MeshPart],
     o: &GlbOptions,
+    repeats: &Repeats,
     w: &mut Weld,
     batch: &[(u32, usize)],
 ) -> MergedBatch {
@@ -1056,14 +1114,18 @@ fn finalize_batch(
         mx: [f32::NEG_INFINITY; 3],
     };
     for &(_, pi) in batch {
-        let n = finalize_append(
-            &parts[pi],
-            o,
-            w,
-            &mut b.pos,
-            &mut b.idx,
-            o.include_normals.then_some(&mut b.norm),
-        );
+        let part = &parts[pi];
+        let n = match repeats.topology(parts, pi, o) {
+            Some(shared) => shared.append(part, o, w, &mut b.pos, &mut b.idx),
+            None => finalize_append(
+                part,
+                o,
+                w,
+                &mut b.pos,
+                &mut b.idx,
+                o.include_normals.then_some(&mut b.norm),
+            ),
+        };
         if o.include_normals {
             // non-triangle parts carry no computed normal
             b.norm.resize(b.pos.len(), [0.0, 1.0, 0.0]);
@@ -1120,6 +1182,9 @@ pub struct MergedData {
     pub nodes: Vec<MergedNodeData>,
     /// `(id, name, parent_id)`; `None` parent marks the root.
     pub hierarchy: Vec<(u32, String, Option<u32>)>,
+    /// Items that are copies of each other, with
+    /// [`GlbOptions::share_repeats`]; otherwise empty.
+    pub placements: Vec<ItemPlacement>,
 }
 
 /// Keep the LAST row of every id and order the rows like the decimal strings
@@ -1155,7 +1220,14 @@ pub fn build_merged(
     o: &GlbOptions,
 ) -> (MergedData, [f32; 3], [f32; 3]) {
     let (colors, buckets) = colour_buckets(parts, items);
-    let run_batch = |w: &mut Weld, batch: &[(u32, usize)]| finalize_batch(parts, o, w, batch);
+    let repeats = if o.share_repeats {
+        let by_colour: Vec<&[(u32, usize)]> = colors.iter().map(|k| &buckets[k][..]).collect();
+        Repeats::find(parts, &by_colour, o)
+    } else {
+        Repeats::default()
+    };
+    let run_batch =
+        |w: &mut Weld, batch: &[(u32, usize)]| finalize_batch(parts, o, &repeats, w, batch);
     let mut nodes: Vec<MergedNodeData> = Vec::with_capacity(colors.len());
     let mut gmin = [f32::INFINITY; 3];
     let mut gmax = [f32::NEG_INFINITY; 3];
@@ -1219,6 +1291,7 @@ pub fn build_merged(
     let merged = MergedData {
         nodes,
         hierarchy: last_per_id(hier, |h| h.0),
+        placements: repeats.placements,
     };
     (merged, gmin, gmax)
 }
@@ -1265,7 +1338,9 @@ pub fn write_glb_merged(
     let mut gmin = [f32::INFINITY; 3];
     let mut gmax = [f32::NEG_INFINITY; 3];
 
-    let run_batch = |w: &mut Weld, batch: &[(u32, usize)]| finalize_batch(parts, o, w, batch);
+    let no_repeats = Repeats::default();
+    let run_batch =
+        |w: &mut Weld, batch: &[(u32, usize)]| finalize_batch(parts, o, &no_repeats, w, batch);
     // BIN layout per colour mesh: indices, then positions, then normals. The
     // index view's size is only known once every part is welded, but it is
     // bounded by the parts' raw index counts — so the index region is laid out

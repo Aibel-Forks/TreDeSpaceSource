@@ -115,6 +115,13 @@ export function StepSection() {
               checked={step.cleanup}
               onChange={(v) => act.setStepOptions({ cleanup: v })}
             />
+            <Checkbox
+              label="Share repeated parts (experimental)"
+              shortcut="assets.step.shareRepeats"
+              tooltip="Store the triangles of identical items once instead of per item — less GPU memory and smaller files, same picture"
+              checked={step.shareRepeats}
+              onChange={(v) => act.setStepOptions({ shareRepeats: v })}
+            />
             <div className="flex gap-2">
               <Button
                 icon={<IconUpload size={14} />}

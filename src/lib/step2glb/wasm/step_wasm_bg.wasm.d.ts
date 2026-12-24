@@ -15,7 +15,7 @@ export const stepsession_finish: (a: number, b: number, c: number, d: number, e:
 export const stepsession_fromIndexFile: (a: any, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const stepsession_jobKind: (a: number) => number;
 export const stepsession_jobs: (a: number) => [number, number];
-export const stepsession_new: (a: any, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+export const stepsession_new: (a: any, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
 export const stepsession_productCount: (a: number) => number;
 export const stepsession_statsWire: (a: number) => [number, number];
 export const stepsession_tessellate: (a: number, b: number, c: number) => [number, number, number, number];

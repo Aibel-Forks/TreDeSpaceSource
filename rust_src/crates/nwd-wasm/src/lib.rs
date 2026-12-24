@@ -69,6 +69,10 @@ pub struct Options {
     pub shard: u32,
     /// Workers converting the file side by side (default 1).
     pub shards: u32,
+    /// Store the triangles of items that are copies of each other once
+    /// (`.tdp` format v10). Off by default. Only [`convert_streaming_tdp`]
+    /// looks at it.
+    pub share_repeats: bool,
 }
 
 #[wasm_bindgen]
@@ -95,6 +99,7 @@ impl Default for Options {
             max_model_triangles: 0,
             shard: 0,
             shards: 1,
+            share_repeats: d.share_repeats,
         }
     }
 }
@@ -125,6 +130,7 @@ impl Options {
             } else {
                 UnitScale::Auto
             },
+            share_repeats: self.share_repeats,
         }
     }
 }
@@ -320,7 +326,8 @@ fn cook_options(compute_normals: bool) -> cooker_core::CookOptions {
 /// Bridge the converter's in-memory merged export to the cooker's input, so a
 /// root can be cooked to `.tdp` without ever serialising a GLB.
 ///
-/// The only transform is the axis flip: [`nwd_core::glb::MergedData`] carries
+/// The only transform is the axis flip (placements are in the file's own axes,
+/// which are the cooker's): [`nwd_core::glb::MergedData`] carries
 /// glTF space (Y-up) because that is what the merged build produces, and the
 /// cooker wants Z-up — the same `[x, -z, y]` the cooker applies when it reads a
 /// GLB, so both paths land on identical bytes. The flip is done in place: the
@@ -359,10 +366,20 @@ pub fn to_cooker_model(merged: nwd_core::glb::MergedData) -> cooker_core::Merged
             parent_id,
         })
         .collect();
+    let placements = merged
+        .placements
+        .into_iter()
+        .map(|p| cooker_core::MergedPlacement {
+            id: p.id,
+            shape: p.shape,
+            rotation: p.rotation,
+            translation: p.translation,
+        })
+        .collect();
     cooker_core::MergedModel {
         nodes,
         hierarchy,
-        placements: Vec::new(),
+        placements,
     }
 }
 

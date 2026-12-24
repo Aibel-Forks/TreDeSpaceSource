@@ -8,7 +8,7 @@ import { NwdSimplifyRows } from './NwdSimplifyRows';
 const LABEL_WIDTH = 64;
 
 /** The Navisworks section's conversion options: normals, lines, vertex cleanup,
- *  simplification, workers. */
+ *  simplification, shared repeats, workers. */
 export function NwdOptionsRows() {
   const { nwd } = assetsState.use();
 
@@ -77,6 +77,13 @@ export function NwdOptionsRows() {
         />
       )}
       <NwdSimplifyRows labelWidth={LABEL_WIDTH} />
+      <Checkbox
+        label="Share repeated parts (experimental)"
+        shortcut="assets.nwd.shareRepeats"
+        tooltip="Store the triangles of identical items once instead of per item — less GPU memory and smaller files, same picture"
+        checked={nwd.shareRepeats}
+        onChange={(v) => act.setNwdOptions({ shareRepeats: v })}
+      />
       <NumberInput
         label="Workers"
         labelPosition="left"

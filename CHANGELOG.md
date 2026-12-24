@@ -7,6 +7,17 @@ version at release time. See CLAUDE.md for the rule.
 Entries from before the stable pilot (0.26.1) have been removed.
 
 - **2026.12.24** (>0.26.22):
+  "Share repeated parts" (experimental, off by default) now also for NWD
+  (hotkey ALT 1794) and STEP (ALT 1143) imports. It works as for RVM: identical
+  items keep one set of triangles between them, the file is CADM v10, and with
+  the option off an import writes the same bytes as before. In STEP a repeat is
+  a product placed more than once, or products with the same geometry; in NWD,
+  items built from the same geometry records. Files get smaller: Huldra_Asbuilt
+  (183,219 items) 100 → 60 MB, the Revit sample Structural 7.4 → 1.3 MB. NWD
+  copies are also welded alike, so small parts that the weld grid used to remove
+  at some places and not at others are kept at all of them. The STEP and NWD
+  wasm modules were rebuilt.
+
   RVM import option "Share repeated parts" (experimental, off by default;
   hotkey ALT 1009): items that are copies of each other keep one set of
   triangles between them, plus a position and rotation each. Every item is still

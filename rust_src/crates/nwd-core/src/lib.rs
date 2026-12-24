@@ -24,9 +24,11 @@ pub mod glb;
 pub mod hierarchy;
 pub mod inspect;
 pub mod properties;
+mod repeats;
 
 pub use container::{Chunk, Container, ReadAt};
 pub use error::{Error, Result};
+pub use repeats::ItemPlacement;
 
 /// A float type usable as a sort key through [`fcmp`].
 pub(crate) trait FloatKey: PartialOrd + Copy {

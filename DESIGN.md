@@ -2280,18 +2280,35 @@ download/storage format if network size ever matters (bake it out at cook
 time), noting the baked-out result inherits the per-primitive item
 granularity and its worse meshlet fill.
 
-## Item-level instancing (CADM v10, RVM, experimental)
+## Item-level instancing (CADM v10, RVM / NWD / STEP, experimental)
 
 Repeated whole items share vertex and index bytes; nothing else changes. Off by
-default: Import Manager → RVM → "Share repeated parts". Its difference from the
+default: Import Manager → RVM, NWD or STEP → "Share repeated parts". Its difference from the
 rejected experiment above is that items are never split, so meshlet count, fill
 and draw work are those of the unshared file.
 
-- **Import**: the parser runs the matcher below per output file and hands the
+- **Import**: each converter finds the repeats of one output file and hands the
   placements to the cooker next to the complete geometry
-  (`ConvertOptions::share_repeats` → `MergedModel::placements`). So import time
-  and memory do not benefit; only the output does. Shapes are never shared
-  between files, which load and unload on their own.
+  (`ConvertOptions::share_repeats` → `MergedModel::placements`). So the
+  converter does all its work and peak memory hardly changes; the cook does get
+  shorter, having less to meshletize. Shapes are never shared between files,
+  which load and unload on their own.
+  - **RVM**: the matcher described under "Report" below.
+  - **STEP** (`step-core/src/repeats.rs`): one shape per product and colour
+    part, keyed by the content of the local mesh, so that a part exported as
+    several products is still one shape. The motion is the assembly's own
+    matrix. Welding is done in local space already.
+  - **NWD** (`nwd-core/src/repeats.rs`): items whose fragments name the same
+    geometry records in the same relative arrangement. The parametric discs and
+    tubes of RVM-loader files are taken in their own frame, so turned copies
+    match too. Meshes baked at another angle are separate records there and stay
+    apart, as do items in several colours in a file without a scene tree.
+    The weld grid (1 cm by default) is fixed in the world, so equal parts come
+    out of it with different triangles and would not match. Copies therefore
+    all use the weld of whichever of the first four kept most triangles. That
+    is the one way the picture differs from an unshared import, and measured
+    against the unwelded file it is for the better: small parts the grid
+    removes at some places are kept at all of them.
 - **Cooker** (`cooker-core/src/share.rs`) runs after all tables and bounds are
   made. It trusts no match: each copy is compared corner by corner with the
   shape (2 mm), because equal parameters can tessellate differently (caps
@@ -2317,9 +2334,11 @@ and draw work are those of the unshared file.
 - **Huldra** (22,605 items): 18,692 placed; vertex + index bytes 8.62 → 4.42 MB,
   with the unchanged 2.68 MB of meshlet records 37 % less in total; files 8.26 →
   6.09 MB. Frame time has not been measured.
+- **NWD samples**, `.tdp` bytes at the app's defaults: Huldra_Asbuilt (183,219
+  items) 100.1 → 59.7 MB with 134,127 items placed; the Revit samples
+  Structural 7.4 → 1.3 MB and Architectural 4.4 → 1.9 MB.
 
 ### Report
-
 
 The experiment above shared single *primitives*, which split items into more,
 emptier meshlets. Sharing whole *items* leaves the meshlet records as they are
@@ -2349,7 +2368,7 @@ arguments lists every option).
 - **Huldra samples** (22,605 items, 1 mm): 45 % of the geometry bytes, 34 % of
   geometry + meshlet records. Sharing across zones adds 0.1 points. One small
   platform — not a basis for a decision.
-- NWD, STEP and IFC are not covered.
+- NWD, STEP and IFC are not covered by the report. IFC does not share repeats.
 
 ## VRAM budget & residency — LIVE (v2, 2026-09)
 
