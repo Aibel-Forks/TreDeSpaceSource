@@ -723,6 +723,7 @@ pub(crate) fn coarsen_cg(
         .sqrt();
         if diag < c.min_item_diag_frac * model_diag {
             new_counts.push(0);
+            on_range(di);
             continue;
         }
 
@@ -749,42 +750,62 @@ pub(crate) fn coarsen_cg(
 
 // ── Meshletization (sequential port of the reference) ─────────────────────────
 
+/// One draw range's meshlets plus the working buffers that build them; reused
+/// across ranges so each range costs no fresh allocation once they have grown.
 #[derive(Default)]
 struct DrMeshletData {
     descs: Vec<MeshletDesc>,
     verts: Vec<u32>,
     tris: Vec<u8>,
     bounds: Vec<MeshletBounds>,
+    local_to_global: Vec<u32>,
+    local_indices: Vec<u32>,
+    local_positions: Vec<[f32; 3]>,
+}
+
+impl DrMeshletData {
+    fn clear(&mut self) {
+        self.descs.clear();
+        self.verts.clear();
+        self.tris.clear();
+        self.bounds.clear();
+        self.local_to_global.clear();
+        self.local_indices.clear();
+        self.local_positions.clear();
+    }
 }
 
 /// `on_range(index)` fires after each draw range is meshletized.
+///
+/// Each range is built into one reused [`DrMeshletData`] and appended to the
+/// colour group straight away, so only one range's meshlets are ever held
+/// twice (collecting every range first doubled the group's meshlet streams).
 pub(crate) fn meshletize_cg(cg: &mut ColorGroup, on_range: &mut dyn FnMut(usize)) -> Result<()> {
     let mut scratch = LocalIndexScratch::new(cg.positions.len());
-    let mut per_dr: Vec<DrMeshletData> = Vec::with_capacity(cg.dr_ids.len());
+    let mut dr = DrMeshletData::default();
     for di in 0..cg.dr_ids.len() {
-        per_dr.push(build_dr_meshlets(cg, di, &mut scratch));
+        build_dr_meshlets(cg, di, &mut scratch, &mut dr);
+        append_dr_meshlets(cg, &dr);
         on_range(di);
     }
-
-    for dr in per_dr {
-        let dr_meshlet_start = cg.meshlet_descs.len() as u32;
-        let vbase = cg.meshlet_verts.len() as u32;
-        let tbase = cg.meshlet_tris.len() as u32;
-        for d in dr.descs {
-            cg.meshlet_descs.push(MeshletDesc {
-                vertex_offset: d.vertex_offset + vbase,
-                triangle_offset: d.triangle_offset + tbase,
-                ..d
-            });
-        }
-        cg.meshlet_verts.extend_from_slice(&dr.verts);
-        cg.meshlet_tris.extend_from_slice(&dr.tris);
-        cg.meshlet_bounds.extend_from_slice(&dr.bounds);
-        cg.dr_meshlet_starts.push(dr_meshlet_start);
-        cg.dr_meshlet_counts
-            .push(cg.meshlet_descs.len() as u32 - dr_meshlet_start);
-    }
     Ok(())
+}
+
+fn append_dr_meshlets(cg: &mut ColorGroup, dr: &DrMeshletData) {
+    let dr_meshlet_start = cg.meshlet_descs.len() as u32;
+    let vbase = cg.meshlet_verts.len() as u32;
+    let tbase = cg.meshlet_tris.len() as u32;
+    cg.meshlet_descs.extend(dr.descs.iter().map(|d| MeshletDesc {
+        vertex_offset: d.vertex_offset + vbase,
+        triangle_offset: d.triangle_offset + tbase,
+        ..*d
+    }));
+    cg.meshlet_verts.extend_from_slice(&dr.verts);
+    cg.meshlet_tris.extend_from_slice(&dr.tris);
+    cg.meshlet_bounds.extend_from_slice(&dr.bounds);
+    cg.dr_meshlet_starts.push(dr_meshlet_start);
+    cg.dr_meshlet_counts
+        .push(cg.meshlet_descs.len() as u32 - dr_meshlet_start);
 }
 
 /// The per-draw-range "global vertex → local index" table, reused across every
@@ -832,34 +853,44 @@ impl LocalIndexScratch {
     }
 }
 
-fn build_dr_meshlets(cg: &ColorGroup, di: usize, scratch: &mut LocalIndexScratch) -> DrMeshletData {
+fn build_dr_meshlets(
+    cg: &ColorGroup,
+    di: usize,
+    scratch: &mut LocalIndexScratch,
+    out: &mut DrMeshletData,
+) {
     let start = cg.dr_starts[di] as usize;
     let count = cg.dr_counts[di] as usize;
     let dr_indices = &cg.indices[start..start + count];
-    let mut out = DrMeshletData::default();
+    out.clear();
 
     // Compact this DR's vertices to a local 0..N range (O(DR) meshopt calls).
     scratch.begin();
-    let mut local_to_global: Vec<u32> = Vec::new();
-    let mut local_indices: Vec<u32> = Vec::with_capacity(count);
     for &g in dr_indices {
-        local_indices.push(scratch.local_of(g, &mut local_to_global));
+        let l = scratch.local_of(g, &mut out.local_to_global);
+        out.local_indices.push(l);
     }
-    if local_to_global.is_empty() {
-        return out;
+    if out.local_to_global.is_empty() {
+        return;
     }
-    let local_positions: Vec<[f32; 3]> = local_to_global
-        .iter()
-        .map(|&g| cg.positions[g as usize])
-        .collect();
+    out.local_positions
+        .extend(out.local_to_global.iter().map(|&g| cg.positions[g as usize]));
+    let local_to_global = &out.local_to_global;
+    let local_positions = &out.local_positions;
 
-    let vertex_bytes: &[u8] = bytemuck::cast_slice::<[f32; 3], u8>(&local_positions);
+    let vertex_bytes: &[u8] = bytemuck::cast_slice::<[f32; 3], u8>(local_positions);
     let adapter = match meshopt::VertexDataAdapter::new(vertex_bytes, 12, 0) {
         Ok(a) => a,
-        Err(_) => return out,
+        Err(_) => return,
     };
-    let opt = meshopt::optimize_vertex_cache(&local_indices, local_positions.len());
-    let ctx = meshopt::build_meshlets(&opt, &adapter, MAX_VERTICES, MAX_TRIANGLES, CONE_WEIGHT);
+    meshopt::optimize_vertex_cache_in_place(&mut out.local_indices, local_positions.len());
+    let ctx = meshopt::build_meshlets(
+        &out.local_indices,
+        &adapter,
+        MAX_VERTICES,
+        MAX_TRIANGLES,
+        CONE_WEIGHT,
+    );
 
     for mi in 0..ctx.len() {
         let m = &ctx.meshlets[mi];
@@ -908,14 +939,16 @@ fn build_dr_meshlets(cg: &ColorGroup, di: usize, scratch: &mut LocalIndexScratch
             aabb_scale,
         });
     }
-    out
 }
 
 // ── Quantized streams + normals (verbatim ports) ──────────────────────────────
 
+/// `meshlet_positions` comes out zero-padded to a multiple of 12 bytes (an odd
+/// vertex count gets one zero vertex): the encoder takes it as 12-byte rows.
 pub(crate) fn build_quantized_streams(cg: &mut ColorGroup) {
     let local_count = cg.meshlet_verts.len();
-    cg.meshlet_positions = Vec::with_capacity(local_count * 6);
+    let positions_len = (local_count * 6).div_ceil(12) * 12;
+    cg.meshlet_positions = Vec::with_capacity(positions_len);
     let has_normals = !cg.normals.is_empty();
     if has_normals {
         cg.meshlet_normals = Vec::with_capacity(local_count * 4);
@@ -943,6 +976,7 @@ pub(crate) fn build_quantized_streams(cg: &mut ColorGroup) {
             }
         }
     }
+    cg.meshlet_positions.resize(positions_len, 0);
 }
 
 fn octahedral_encode_snorm16(n: [f32; 3]) -> [i16; 2] {
@@ -1052,17 +1086,15 @@ pub(crate) fn pack_binary(
     for cg in color_groups {
         let d = cg.dr_ids.len() as u64;
 
-        debug_assert_eq!(cg.meshlet_positions.len() % 6, 0);
         debug_assert_eq!(cg.meshlet_normals.len() % 4, 0);
         debug_assert_eq!(cg.meshlet_tris.len() % 4, 0);
         let desc_c = encode_stream(&cg.meshlet_descs)?;
         let tris_c = encode_stream(bytemuck::cast_slice::<u8, [u8; 4]>(&cg.meshlet_tris))?;
         let bounds_c = encode_stream(&cg.meshlet_bounds)?;
-        let positions_c = {
-            let mut padded = cg.meshlet_positions.clone();
-            padded.resize(padded.len().div_ceil(12) * 12, 0);
-            encode_stream(bytemuck::cast_slice::<u8, [u8; 12]>(&padded))?
-        };
+        // build_quantized_streams already zero-padded it to whole 12-byte rows
+        debug_assert_eq!(cg.meshlet_positions.len() % 12, 0);
+        let positions_c =
+            encode_stream(bytemuck::cast_slice::<u8, [u8; 12]>(&cg.meshlet_positions))?;
         let normals_c = encode_stream(bytemuck::cast_slice::<u8, [u8; 4]>(&cg.meshlet_normals))?;
 
         let draw_range_off = offset;

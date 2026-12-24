@@ -69,7 +69,10 @@ pub fn encode_vertex_buffer<T>(vertices: &[T]) -> Result<Vec<u8>> {
             mem::size_of::<T>(),
         )
     };
-    result.resize(size, 0u8);
+    // The bound is a worst case, often several times the encoded size: give
+    // the slack back rather than leave it held for as long as the result lives.
+    result.truncate(size);
+    result.shrink_to_fit();
     Ok(result)
 }
 

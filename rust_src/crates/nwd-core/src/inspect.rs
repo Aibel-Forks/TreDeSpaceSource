@@ -121,42 +121,55 @@ const TRAILER_TAG: std::ops::RangeInclusive<u32> = 400..=599;
 /// six Revit ones, 1 (centimetres) on an Inventor-loader file — the three
 /// codes each match the geometry's real unit.
 pub fn loaders(data: &[u8]) -> Loaders {
+    let mut found = Loaders::default();
+    let mut o = 0usize;
+    while o + 8 <= data.len() {
+        loader_slot(data, o, &mut found);
+        o += 4;
+    }
+    found
+}
+
+/// Longest plugin name a slot may carry.
+const MAX_LOADER_NAME: usize = 96;
+
+/// Bytes [`loader_slot`] may read from its position on: the length word,
+/// the longest name and the File trailer's three words.
+const LOADER_REACH: usize = 4 + MAX_LOADER_NAME + 12;
+
+/// One step of [`loaders`]: the slot whose length word is at `o`, if there
+/// is one. Reads nothing past `o + LOADER_REACH`.
+fn loader_slot(data: &[u8], o: usize, found: &mut Loaders) {
     const READER: &[u8] = b"LcNwcLoaderPlugin:";
     const EXPORTER: &[u8] = b"nwexport";
     const REVIT_READER: &[u8] = b"lcldrevit";
     const REVIT_EXPORTER: &[u8] = b"revit";
-    const MAX_NAME: usize = 96;
     let ident = |s: &[u8], extra: &[u8]| {
         !s.is_empty()
             && s.iter()
                 .all(|b| b.is_ascii_alphanumeric() || extra.contains(b))
     };
-    let mut found = Loaders::default();
-    let mut o = 0usize;
-    while o + 8 <= data.len() {
-        let len = u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) as usize;
-        o += 4;
-        if !(EXPORTER.len() < len && len <= MAX_NAME) {
-            continue;
-        }
-        let Some(s) = data.get(o..o + len) else {
-            continue;
-        };
-        let revit = match (s.strip_prefix(READER), s.strip_prefix(EXPORTER)) {
-            (Some(n), _) if ident(n, b"_") => n == REVIT_READER,
-            (None, Some(n)) if ident(n, b"") => n == REVIT_EXPORTER,
-            _ => continue,
-        };
-        if revit {
-            found.revit = true;
-        } else {
-            found.other = true;
-        }
-        if let Some(code) = trailer_unit(data, o + len.div_ceil(4) * 4) {
-            found.units |= 1 << code;
-        }
+    let len = u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) as usize;
+    let o = o + 4;
+    if !(EXPORTER.len() < len && len <= MAX_LOADER_NAME) {
+        return;
     }
-    found
+    let Some(s) = data.get(o..o + len) else {
+        return;
+    };
+    let revit = match (s.strip_prefix(READER), s.strip_prefix(EXPORTER)) {
+        (Some(n), _) if ident(n, b"_") => n == REVIT_READER,
+        (None, Some(n)) if ident(n, b"") => n == REVIT_EXPORTER,
+        _ => return,
+    };
+    if revit {
+        found.revit = true;
+    } else {
+        found.other = true;
+    }
+    if let Some(code) = trailer_unit(data, o + len.div_ceil(4) * 4) {
+        found.units |= 1 << code;
+    }
 }
 
 /// The unit code of a File trailer `[tag][unit][1]` starting at `o`, if the
@@ -169,58 +182,6 @@ fn trailer_unit(data: &[u8], o: usize) -> Option<u32> {
     let (tag, unit, one) = (word(0)?, word(1)?, word(2)?);
     (TRAILER_TAG.contains(&tag) && one == 1 && (unit as usize) < NAVISWORKS_UNITS.len())
         .then_some(unit)
-}
-
-/// Fraction of bytes that are printable ASCII.
-fn printable_ratio(data: &[u8]) -> f64 {
-    if data.is_empty() {
-        return 0.0;
-    }
-    let p = data
-        .iter()
-        .filter(|&&b| (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\t')
-        .count();
-    p as f64 / data.len() as f64
-}
-
-/// Fraction of 4-byte windows that parse as a "plausible model" float32
-/// (finite, |x| in [1e-4, 1e6] or exactly 0).
-fn float_ratio(data: &[u8]) -> f64 {
-    if data.len() < 16 {
-        return 0.0;
-    }
-    let n = data.len() / 4;
-    let mut good = 0usize;
-    for i in 0..n {
-        let f = f32::from_le_bytes([
-            data[i * 4],
-            data[i * 4 + 1],
-            data[i * 4 + 2],
-            data[i * 4 + 3],
-        ]);
-        if f == 0.0 || (f.is_finite() && (1e-4..1e6).contains(&f.abs())) {
-            good += 1;
-        }
-    }
-    good as f64 / n as f64
-}
-
-/// Fraction of 8-byte windows that parse as a finite f64 "world coordinate"
-/// (|x| in [10, 1e6]) — distinctive of the spatial/fragment transform stream.
-fn f64_world_ratio(data: &[u8]) -> f64 {
-    if data.len() < 32 {
-        return 0.0;
-    }
-    let n = (data.len() - 8) / 4; // 4-byte-aligned starts
-    let mut good = 0usize;
-    for i in 0..n {
-        let o = i * 4;
-        let v = f64::from_le_bytes(data[o..o + 8].try_into().unwrap());
-        if v.is_finite() && (10.0..=1.0e6).contains(&v.abs()) {
-            good += 1;
-        }
-    }
-    good as f64 / n as f64
 }
 
 /// Extract NUL/control-delimited printable runs of length ≥ `min_len`.
@@ -275,8 +236,20 @@ pub fn looks_like_hierarchy(data: &[u8]) -> bool {
     }
 }
 
-fn classify(data: &[u8], strings: &[String]) -> ChunkKind {
+/// What [`classify`] reads of a chunk: its first bytes, its length and its
+/// byte statistics — gathered by [`Sniff`] without holding the payload.
+struct ChunkSummary {
+    /// The first [`SUMMARY_HEAD`] bytes (fewer when the chunk is shorter).
+    head: Vec<u8>,
+    len: usize,
+    float_ratio: f64,
+    printable_ratio: f64,
+    f64_world_ratio: f64,
+}
+
+fn classify(c: &ChunkSummary, strings: &[String]) -> ChunkKind {
     let joined = strings.join("\n");
+    let data = &c.head;
     if data.starts_with(b"{") || data.iter().take(8).any(|&b| b == b'{') && joined.contains("\":") {
         return ChunkKind::Json;
     }
@@ -305,12 +278,12 @@ fn classify(data: &[u8], strings: &[String]) -> ChunkKind {
     if joined.contains("lcldrvm_container") {
         return ChunkKind::LogicalHierarchy;
     }
-    let fr = float_ratio(data);
-    let pr = printable_ratio(data);
+    let fr = c.float_ratio;
+    let pr = c.printable_ratio;
     // Spatial/fragment streams carry many f64 *world* translations (coords in
     // the tens..hundreds-of-thousands). Geometry uses only small f32 locals, so
     // a high f64-world density distinguishes the two — check it first.
-    if data.len() > 4096 && f64_world_ratio(data) > 0.02 {
+    if c.len > 4096 && c.f64_world_ratio > 0.02 {
         return ChunkKind::SpatialOrFragments;
     }
     if fr > 0.6 {
@@ -322,6 +295,157 @@ fn classify(data: &[u8], strings: &[String]) -> ChunkKind {
     ChunkKind::Unknown
 }
 
+/// Bytes of a chunk inflated at a time while it is sniffed.
+const SNIFF_BLOCK: usize = 256 << 10;
+
+/// Bytes [`looks_like_hierarchy`] may read: a header of up to 100 000 words
+/// plus the first record's four.
+const SUMMARY_HEAD: usize = 4 + 4 * 100_000 + 16;
+
+/// Most strings kept per chunk ([`extract_strings`]'s `max_out`).
+const SNIFF_STRINGS: usize = 32;
+
+/// A chunk's payload fed in blocks, gathering exactly what [`classify`],
+/// [`extract_strings`]`(…, 4, 32)` and [`loaders`] would compute from the
+/// whole payload. Its length must be known up front (the window counts of
+/// the ratios depend on it).
+struct Sniff {
+    len: usize,
+    fed: usize,
+    head: Vec<u8>,
+    strings: Vec<String>,
+    run: Vec<u8>,
+    printable: usize,
+    floats: usize,
+    worlds: usize,
+    /// The bytes of the word being assembled, and how many it has.
+    word: [u8; 4],
+    word_fill: usize,
+    /// Index of the next whole word, and the last whole word seen.
+    words: usize,
+    prev_word: [u8; 4],
+    /// `loaders`' window: input from offset `slot_base` on, scanned up to
+    /// `slot_at`.
+    slots: Vec<u8>,
+    slot_base: usize,
+    slot_at: usize,
+    loaders: Loaders,
+}
+
+impl Sniff {
+    fn new(len: usize) -> Sniff {
+        Sniff {
+            len,
+            fed: 0,
+            head: Vec::with_capacity(len.min(SUMMARY_HEAD)),
+            strings: Vec::new(),
+            run: Vec::new(),
+            printable: 0,
+            floats: 0,
+            worlds: 0,
+            word: [0; 4],
+            word_fill: 0,
+            words: 0,
+            prev_word: [0; 4],
+            slots: Vec::new(),
+            slot_base: 0,
+            slot_at: 0,
+            loaders: Loaders::default(),
+        }
+    }
+
+    fn feed(&mut self, block: &[u8]) {
+        if self.head.len() < SUMMARY_HEAD {
+            let take = (SUMMARY_HEAD - self.head.len()).min(block.len());
+            self.head.extend_from_slice(&block[..take]);
+        }
+        for &b in block {
+            self.byte(b);
+        }
+        self.fed += block.len();
+        self.slots.extend_from_slice(block);
+        self.scan_slots(false);
+    }
+
+    fn byte(&mut self, b: u8) {
+        if (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\t' {
+            self.printable += 1;
+        }
+        if self.strings.len() < SNIFF_STRINGS {
+            if (0x20..0x7f).contains(&b) {
+                self.run.push(b);
+            } else {
+                if self.run.len() >= 4 {
+                    self.strings.push(String::from_utf8_lossy(&self.run).into_owned());
+                }
+                self.run.clear();
+            }
+        }
+        self.word[self.word_fill] = b;
+        self.word_fill += 1;
+        if self.word_fill == 4 {
+            self.word_fill = 0;
+            self.whole_word();
+        }
+    }
+
+    /// Word `self.words` is complete: count it for `float_ratio`, and the
+    /// 8-byte window it closes for `f64_world_ratio`.
+    fn whole_word(&mut self) {
+        let w = self.word;
+        let f = f32::from_le_bytes(w);
+        if f == 0.0 || (f.is_finite() && (1e-4..1e6).contains(&f.abs())) {
+            self.floats += 1;
+        }
+        let j = self.words;
+        if j >= 1 && self.len >= 32 && j - 1 < (self.len - 8) / 4 {
+            let mut eight = [0u8; 8];
+            eight[..4].copy_from_slice(&self.prev_word);
+            eight[4..].copy_from_slice(&w);
+            let v = f64::from_le_bytes(eight);
+            if v.is_finite() && (10.0..=1.0e6).contains(&v.abs()) {
+                self.worlds += 1;
+            }
+        }
+        self.prev_word = w;
+        self.words += 1;
+    }
+
+    /// Run [`loader_slot`] at every 4-byte step whose reach lies inside the
+    /// bytes fed so far (all remaining ones at the end, where the window's
+    /// end is the payload's), then drop what no later step can read.
+    fn scan_slots(&mut self, end: bool) {
+        let have = self.slot_base + self.slots.len();
+        while self.slot_at + 8 <= have && (end || self.slot_at + LOADER_REACH <= have) {
+            loader_slot(&self.slots, self.slot_at - self.slot_base, &mut self.loaders);
+            self.slot_at += 4;
+        }
+        let drop = self.slot_at - self.slot_base;
+        if drop > 0 && drop >= self.slots.len() / 2 {
+            self.slots.drain(..drop);
+            self.slot_base = self.slot_at;
+        }
+    }
+
+    fn finish(mut self) -> (ChunkSummary, Vec<String>, Loaders) {
+        debug_assert_eq!(self.fed, self.len);
+        if self.strings.len() < SNIFF_STRINGS && self.run.len() >= 4 {
+            self.strings.push(String::from_utf8_lossy(&self.run).into_owned());
+        }
+        self.scan_slots(true);
+        let len = self.len;
+        let ratio = |good: usize, n: usize| good as f64 / n as f64;
+        let summary = ChunkSummary {
+            float_ratio: if len < 16 { 0.0 } else { ratio(self.floats, len / 4) },
+            printable_ratio: if len == 0 { 0.0 } else { ratio(self.printable, len) },
+            f64_world_ratio: if len < 32 { 0.0 } else { ratio(self.worlds, (len - 8) / 4) },
+            head: self.head,
+            len,
+        };
+        (summary, self.strings, self.loaders)
+    }
+}
+
 /// Classify every chunk in a container.
 pub fn classify_all(c: &Container) -> Vec<ChunkInfo> {
     classify_except(c, &[])
@@ -331,16 +455,25 @@ pub fn classify_all(c: &Container) -> Vec<ChunkInfo> {
 /// the geometry chain pinned by [`geometry_chunks_by_index`]) are labelled
 /// `Geometry` WITHOUT being inflated or sniffed: they are the byte bulk of a
 /// model and their kind is already known exactly. The rest are classified in
-/// parallel (each chunk is inflated, sniffed and dropped on its worker).
+/// parallel. Each chunk is streamed through a [`Sniff`], so even the
+/// placement stream — hundreds of MB inflated on a large model — is never
+/// held whole (wasm memory never shrinks: one such chunk would set every
+/// worker's memory floor for the rest of the import).
 pub fn classify_except(c: &Container, geometry: &[usize]) -> Vec<ChunkInfo> {
     let one = |index: usize| -> ChunkInfo {
         let ch = &c.chunks[index];
         let (kind, strings, loaders) = if geometry.binary_search(&index).is_ok() {
             (ChunkKind::Geometry, Vec::new(), Loaders::default())
         } else {
-            let data = c.data(index);
-            let strings = extract_strings(&data, 4, 32);
-            (classify(&data, &strings), strings, loaders(&data))
+            let mut sniff = Sniff::new(ch.inflated_len);
+            if !c.stream(index, SNIFF_BLOCK, |b| sniff.feed(b)) {
+                // not a clean stream: sniff what `data` returns instead
+                let data = c.data(index);
+                sniff = Sniff::new(data.len());
+                sniff.feed(&data);
+            }
+            let (summary, strings, loaders) = sniff.finish();
+            (classify(&summary, &strings), strings, loaders)
         };
         ChunkInfo {
             index,
@@ -436,6 +569,124 @@ pub fn geometry_chunks_by_index(c: &Container) -> Option<(Vec<usize>, Vec<u32>)>
 #[cfg(test)]
 mod tests {
     use super::{loaders, Loaders};
+
+    mod sniff {
+        use super::super::{extract_strings, loaders, looks_like_hierarchy, Sniff, SUMMARY_HEAD};
+
+        /// Fraction of bytes that are printable ASCII.
+        fn printable_ratio(data: &[u8]) -> f64 {
+            if data.is_empty() {
+                return 0.0;
+            }
+            let p = data
+                .iter()
+                .filter(|&&b| (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\t')
+                .count();
+            p as f64 / data.len() as f64
+        }
+
+        /// Fraction of 4-byte windows that parse as a "plausible model" float32
+        /// (finite, |x| in [1e-4, 1e6] or exactly 0).
+        fn float_ratio(data: &[u8]) -> f64 {
+            if data.len() < 16 {
+                return 0.0;
+            }
+            let n = data.len() / 4;
+            let mut good = 0usize;
+            for i in 0..n {
+                let f = f32::from_le_bytes([
+                    data[i * 4],
+                    data[i * 4 + 1],
+                    data[i * 4 + 2],
+                    data[i * 4 + 3],
+                ]);
+                if f == 0.0 || (f.is_finite() && (1e-4..1e6).contains(&f.abs())) {
+                    good += 1;
+                }
+            }
+            good as f64 / n as f64
+        }
+
+        /// Fraction of 8-byte windows that parse as a finite f64 "world coordinate"
+        /// (|x| in [10, 1e6]) — distinctive of the spatial/fragment transform stream.
+        fn f64_world_ratio(data: &[u8]) -> f64 {
+            if data.len() < 32 {
+                return 0.0;
+            }
+            let n = (data.len() - 8) / 4; // 4-byte-aligned starts
+            let mut good = 0usize;
+            for i in 0..n {
+                let o = i * 4;
+                let v = f64::from_le_bytes(data[o..o + 8].try_into().unwrap());
+                if v.is_finite() && (10.0..=1.0e6).contains(&v.abs()) {
+                    good += 1;
+                }
+            }
+            good as f64 / n as f64
+        }
+
+        /// Deterministic pseudo-random bytes (xorshift).
+        fn noise(n: usize, seed: u64) -> Vec<u8> {
+            let mut x = seed | 1;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        }
+
+        /// A payload mixing everything the classifier looks at: text runs,
+        /// f32 locals, f64 world coordinates, plugin slots with trailers, and
+        /// noise — at lengths that are not multiples of 4.
+        fn payload(n: usize, seed: u64) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"\0LcOpNwdGeometry\0lcldrvm_container\0/AB-12 path\0");
+            for k in 0..200u32 {
+                v.extend_from_slice(&(k as f32 * 0.25).to_le_bytes());
+                v.extend_from_slice(&(1000.0 + k as f64).to_le_bytes());
+            }
+            for name in ["LcNwcLoaderPlugin:lcldrevit", "nwexportrevit", "LcNwcLoaderPlugin:lcldrvm"] {
+                v.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                v.extend_from_slice(name.as_bytes());
+                v.resize(v.len().div_ceil(4) * 4, 0);
+                for w in [449u32, 3, 1] {
+                    v.extend_from_slice(&w.to_le_bytes());
+                }
+                v.extend_from_slice(&noise(3, seed));
+            }
+            while v.len() < n {
+                v.extend_from_slice(&noise(97, seed ^ v.len() as u64));
+                v.extend_from_slice(b"printable text run\n");
+            }
+            v.truncate(n);
+            v
+        }
+
+        #[test]
+        fn streamed_sniff_equals_the_whole_payload_functions() {
+            for (n, seed) in [(0, 1), (7, 2), (31, 3), (33, 4), (4097, 5), (70_001, 6), (SUMMARY_HEAD + 5, 7)] {
+                let data = payload(n, seed);
+                for block in [1, 3, 4, 64, 1000, 65_536, n.max(1)] {
+                    let mut s = Sniff::new(data.len());
+                    for piece in data.chunks(block) {
+                        s.feed(piece);
+                    }
+                    let (sum, strings, found) = s.finish();
+                    assert_eq!(strings, extract_strings(&data, 4, 32), "n={n} block={block}");
+                    assert_eq!(found, loaders(&data), "n={n} block={block}");
+                    assert_eq!(sum.len, data.len());
+                    assert_eq!(sum.head, data[..data.len().min(SUMMARY_HEAD)]);
+                    assert_eq!(looks_like_hierarchy(&sum.head), looks_like_hierarchy(&data));
+                    assert_eq!(sum.float_ratio.to_bits(), float_ratio(&data).to_bits());
+                    assert_eq!(sum.printable_ratio.to_bits(), printable_ratio(&data).to_bits());
+                    assert_eq!(sum.f64_world_ratio.to_bits(), f64_world_ratio(&data).to_bits());
+                }
+            }
+        }
+    }
 
     /// `[len][name, NUL-padded to 4]` behind `lead` bytes of other data.
     fn slot(lead: usize, name: &str) -> Vec<u8> {

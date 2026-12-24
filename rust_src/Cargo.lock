@@ -1331,6 +1331,7 @@ dependencies = [
  "bytemuck",
  "md5",
  "meshopt 0.6.2",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tess2-rust",
@@ -1509,6 +1510,7 @@ dependencies = [
  "memmap2",
  "meshopt 0.6.2",
  "proptest",
+ "rustc-hash",
  "serde_json",
  "tess2-rust",
 ]

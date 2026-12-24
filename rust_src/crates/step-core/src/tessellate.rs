@@ -291,7 +291,7 @@ pub fn tessellate_item(
                 let map = p.get(1).and_then(|v| v.as_ref_id());
                 let target = p.get(2).and_then(|v| v.as_ref_id());
                 if let Some(map) = map {
-                    let mut sub = MeshSet::default();
+                    let mut sub = out.empty_like();
                     let mut any = false;
                     if let Some(mp) = sf.params(map) {
                         let origin = mp.first().and_then(|v| v.as_ref_id());
@@ -879,6 +879,7 @@ fn tessellate_faces(
         return;
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let skip_normals = out.skip_normals;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|s| {
         for _ in 0..cx.threads.min(faces.len()) {
@@ -889,7 +890,7 @@ fn tessellate_faces(
                 if i >= faces.len() {
                     break;
                 }
-                let mut m = MeshSet::default();
+                let mut m = MeshSet::new(skip_normals);
                 let mut st = TessStats::default();
                 tessellate_face(cx, faces[i], color, &mut m, &mut st);
                 cx.face_done();
@@ -1930,8 +1931,10 @@ fn refine_and_emit(
     let max_du = surf.u_step(tp.deflection, tp.max_angle);
     let max_dv = surf.v_step(tp.deflection, tp.max_angle);
     let needs_dev = !matches!(surf, Surface::Plane(_));
+    // refine_uv evaluates every final vertex in 3D already; reuse those
+    let mut pts3 = None;
     if max_du.is_finite() || max_dv.is_finite() || needs_dev {
-        refine_uv(
+        pts3 = Some(refine_uv(
             surf,
             &mut verts_uv,
             &mut tris,
@@ -1939,18 +1942,24 @@ fn refine_and_emit(
             max_dv,
             tp.deflection,
             if needs_dev { Some((su, sv)) } else { None },
-        );
+        ));
     }
 
     // map to 3D + normals; fix winding to match the face normal
     let flip = !same_sense;
     let base = mesh.positions.len() as u32 / 3;
-    for p in &verts_uv {
-        let pos = surf.point(p[0], p[1]);
-        let mut n = surf.normal(p[0], p[1]);
-        if flip {
-            n = n.scale(-1.0);
-        }
+    for (i, p) in verts_uv.iter().enumerate() {
+        let pos = match &pts3 {
+            Some(pts3) => pts3[i],
+            None => surf.point(p[0], p[1]),
+        };
+        let n = if mesh.skip_normals {
+            V3::ZERO
+        } else if flip {
+            surf.normal(p[0], p[1]).scale(-1.0)
+        } else {
+            surf.normal(p[0], p[1])
+        };
         mesh.push_vertex(pos, n);
     }
     for t in &tris {
@@ -2772,10 +2781,13 @@ fn tessellate_unbounded(
         let v = v0 + (v1 - v0) * j as f64 / nv as f64;
         for i in 0..=nu {
             let u = u0 + (u1 - u0) * i as f64 / nu as f64;
-            let mut n = surf.normal(u, v);
-            if !same_sense {
-                n = n.scale(-1.0);
-            }
+            let n = if mesh.skip_normals {
+                V3::ZERO
+            } else if same_sense {
+                surf.normal(u, v)
+            } else {
+                surf.normal(u, v).scale(-1.0)
+            };
             mesh.push_vertex(surf.point(u, v), n);
         }
     }
@@ -2801,7 +2813,8 @@ fn tessellate_unbounded(
 /// surface point at the UV midpoint). Triangles whose 3D normal disagrees
 /// with the surface normal ("folds", typically slivers on curved surfaces)
 /// get their longest edge split; edge marks are collected globally first so
-/// neighbours split consistently and no T-junction cracks appear.
+/// neighbours split consistently and no T-junction cracks appear. Returns the
+/// 3D point of every (final) vertex, `surf.point` of its UV.
 fn refine_uv(
     surf: &Surface,
     verts: &mut Vec<[f64; 2]>,
@@ -2810,7 +2823,7 @@ fn refine_uv(
     max_dv: f64,
     defl: f64,
     flip_metric: Option<(f64, f64)>,
-) {
+) -> Vec<V3> {
     let mut pts3: Vec<V3> = verts.iter().map(|p| surf.point(p[0], p[1])).collect();
     let check_dev = !matches!(surf, Surface::Plane(_));
 
@@ -2841,7 +2854,9 @@ fn refine_uv(
     };
 
     for _pass in 0..12 {
-        let mut mid: HashMap<(u32, u32), u32> = HashMap::new();
+        // edge-keyed lookups only, never iterated: the fast hasher can't
+        // reach the output
+        let mut mid: rustc_hash::FxHashMap<(u32, u32), u32> = rustc_hash::FxHashMap::default();
         let mut out: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
         let mut split_any = false;
 
@@ -2888,7 +2903,7 @@ fn refine_uv(
         // phase 1: mark edges — per-edge criteria plus the longest edge of
         // any folded triangle (marks are global, so adjacency stays crack
         // free in phase 2)
-        let mut marked: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        let mut marked: rustc_hash::FxHashSet<(u32, u32)> = rustc_hash::FxHashSet::default();
         let key = |i: u32, j: u32| (i.min(j), i.max(j));
         for t in tris.iter() {
             for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
@@ -3034,6 +3049,7 @@ fn refine_uv(
             break;
         }
     }
+    pts3
 }
 
 // ------------------------------------------------- AP242 tessellated geometry
@@ -3176,33 +3192,44 @@ fn delaunay_flip(verts: &[[f64; 2]], tris: &mut Vec<[u32; 3]>, su: f64, sv: f64)
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     };
 
+    // undirected edge (packed `min << 32 | max`) -> its first two
+    // (triangle, opposite vertex) in triangle order, plus how many triangles
+    // share it; only edges shared by exactly two can flip
+    type Adj = ([(u32, u32); 2], u32);
+    let mut edge_map: rustc_hash::FxHashMap<u64, Adj> = rustc_hash::FxHashMap::default();
+    let mut interior: Vec<(u64, [(u32, u32); 2])> = Vec::new();
     for _sweep in 0..6 {
-        // interior edge -> (tri index, opposite vertex)
-        let mut edge_map: HashMap<(u32, u32), Vec<(usize, u32)>> = HashMap::new();
+        edge_map.clear();
         for (ti, t) in tris.iter().enumerate() {
             for k in 0..3 {
                 let (i, j, o) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
-                edge_map
-                    .entry((i.min(j), i.max(j)))
-                    .or_default()
-                    .push((ti, o));
+                let key = (i.min(j) as u64) << 32 | i.max(j) as u64;
+                let e = edge_map.entry(key).or_insert(([(0, 0); 2], 0));
+                if e.1 < 2 {
+                    e.0[e.1 as usize] = (ti as u32, o);
+                }
+                e.1 += 1;
             }
         }
+        // the map's order is the hasher's; flip in sorted edge order so the
+        // triangulation (and the GLB bytes) are reproducible
+        interior.clear();
+        interior.extend(
+            edge_map
+                .iter()
+                .filter(|(_, e)| e.1 == 2)
+                .map(|(&k, e)| (k, e.0)),
+        );
+        interior.sort_unstable_by_key(|e| e.0);
         let mut dirty: Vec<bool> = vec![false; tris.len()];
         let mut flips = 0usize;
-        // HashMap order is randomized per process; flip in sorted edge order
-        // so the triangulation (and the GLB bytes) are reproducible
-        let mut edges: Vec<_> = edge_map.iter().collect();
-        edges.sort_unstable_by_key(|(k, _)| **k);
-        for ((i, j), adj) in edges {
-            if adj.len() != 2 {
-                continue;
-            }
-            let ((t1, o1), (t2, o2)) = (adj[0], adj[1]);
+        for &(edge, [(t1, o1), (t2, o2)]) in &interior {
+            let (i, j) = ((edge >> 32) as u32, edge as u32);
+            let (t1, t2) = (t1 as usize, t2 as usize);
             if dirty[t1] || dirty[t2] || o1 == o2 {
                 continue;
             }
-            let (pi, pj, po1, po2) = (p(*i), p(*j), p(o1), p(o2));
+            let (pi, pj, po1, po2) = (p(i), p(j), p(o1), p(o2));
             // candidate triangles after the flip must keep CCW orientation
             if area2(po1, po2, pj) <= 1e-18 || area2(po2, po1, pi) <= 1e-18 {
                 continue;
@@ -3210,8 +3237,8 @@ fn delaunay_flip(verts: &[[f64; 2]], tris: &mut Vec<[u32; 3]>, su: f64, sv: f64)
             let before = min_angle(pi, pj, po1).min(min_angle(pj, pi, po2));
             let after = min_angle(po1, po2, pj).min(min_angle(po2, po1, pi));
             if after > before + 1e-12 {
-                tris[t1] = [o1, o2, *j];
-                tris[t2] = [o2, o1, *i];
+                tris[t1] = [o1, o2, j];
+                tris[t2] = [o2, o1, i];
                 dirty[t1] = true;
                 dirty[t2] = true;
                 flips += 1;

@@ -204,6 +204,11 @@ export function convert_ifc(ifc_bytes, opts, on_progress) {
  * cooker, so no GLB is built, serialised or parsed. Names come back as
  * `<stem>.tdp`, each optionally followed by `<stem>.coarse.tdp` when `coarsen`
  * is set, plus the usual trailing `status_file.json`.
+ *
+ * `on_progress` gets `0` before any work (the source is already in wasm memory by
+ * then, so a caller can free its own copy), the geometry fraction up to `0.9`,
+ * `0.95` as each output is cooked and `1` at the end. The source bytes are owned
+ * here and freed once the treeview hierarchy is built, before cooking.
  * @param {Uint8Array} ifc_bytes
  * @param {Options} opts
  * @param {Function | null | undefined} on_progress

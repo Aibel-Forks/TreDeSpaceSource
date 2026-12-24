@@ -1,7 +1,5 @@
 //! Triangle mesh container, md5-based deduplication and meshoptimizer pass.
 
-use std::collections::HashMap;
-
 use crate::geom::{v3, M4, V3};
 
 #[derive(Default, Clone)]
@@ -17,6 +15,11 @@ pub struct TriMesh {
     /// geometry from a GEOMETRIC_CURVE_SET. The triangle-only passes
     /// (meshoptimizer, simplification) are skipped and it emits glTF mode 1.
     pub lines: bool,
+    /// This mesh's normals are dropped before anything reads them (a
+    /// position-only conversion): [`Self::push_vertex`] keeps positions only
+    /// (so `normals` stays empty) and tessellation skips evaluating the
+    /// surface normal at every vertex — four extra surface evaluations each.
+    pub skip_normals: bool,
 }
 
 impl TriMesh {
@@ -54,6 +57,9 @@ impl TriMesh {
 
     pub fn push_vertex(&mut self, p: V3, n: V3) {
         self.positions.extend_from_slice(&[p.x, p.y, p.z]);
+        if self.skip_normals {
+            return;
+        }
         self.normals
             .extend_from_slice(&[n.x as f32, n.y as f32, n.z as f32]);
     }
@@ -116,6 +122,9 @@ impl TriMesh {
     /// Area-weighted face normals for vertices [vbase..] whose normal is zero,
     /// using triangles starting at index offset `istart`.
     pub fn compute_missing_normals(&mut self, vbase: usize, istart: usize) {
+        if self.skip_normals {
+            return;
+        }
         let idx = &self.indices[istart..];
         let mut acc = vec![V3::ZERO; self.vertex_count() - vbase];
         for t in idx.chunks(3) {
@@ -271,7 +280,7 @@ impl TriMesh {
 
         // compact to the surviving vertices, preserving their normals
         let has_normals = !self.normals.is_empty();
-        let mut remap: HashMap<u32, u32> = HashMap::new();
+        let mut remap: std::collections::HashMap<u32, u32> = Default::default();
         let mut out_pos: Vec<f64> = Vec::new();
         let mut out_nrm: Vec<f32> = Vec::new();
         let mut out_idx: Vec<u32> = Vec::with_capacity(idx.len());
@@ -323,8 +332,11 @@ impl TriMesh {
             [positions[i], positions[i + 1], positions[i + 2]]
         };
 
-        // 1) weld duplicate positions on the quantized grid
-        let mut seen: HashMap<[i64; 3], u32> = HashMap::new();
+        // 1) weld duplicate positions on the quantized grid (never iterated:
+        //    the pool grows in index order, so the hasher can't leak into it)
+        //    — not pre-sized: most vertices are duplicates, so a table sized
+        //    for all of them would dwarf the mesh itself
+        let mut seen: rustc_hash::FxHashMap<[i64; 3], u32> = rustc_hash::FxHashMap::default();
         let mut pos: Vec<f64> = Vec::new();
         let mut idx: Vec<u32> = Vec::with_capacity(self.indices.len());
         for &i in &self.indices {
@@ -359,7 +371,8 @@ impl TriMesh {
 
         // 3) drop degenerate triangles (repeated index, coincident positions,
         //    near-zero area) and 4) compact the pool to first-use order
-        let mut remap: HashMap<u32, u32> = HashMap::new();
+        const UNSEEN: u32 = u32::MAX;
+        let mut remap: Vec<u32> = vec![UNSEEN; pos.len() / 3];
         let mut out_pos: Vec<f64> = Vec::new();
         let mut out_idx: Vec<u32> = Vec::with_capacity(idx.len());
         for t in idx.chunks(3) {
@@ -376,12 +389,12 @@ impl TriMesh {
                 continue;
             }
             for &i in t {
-                let next = (out_pos.len() / 3) as u32;
-                let ni = *remap.entry(i).or_insert_with(|| {
+                let slot = &mut remap[i as usize];
+                if *slot == UNSEEN {
+                    *slot = (out_pos.len() / 3) as u32;
                     out_pos.extend_from_slice(&pos3(&pos, i));
-                    next
-                });
-                out_idx.push(ni);
+                }
+                out_idx.push(*slot);
             }
         }
         self.positions = out_pos;
@@ -457,9 +470,27 @@ pub fn as_bytes_u32(v: &[u32]) -> &[u8] {
 #[derive(Default, Clone)]
 pub struct MeshSet {
     pub parts: Vec<(Option<[f32; 4]>, TriMesh)>,
+    /// Handed to every bucket created from here on (see
+    /// [`TriMesh::skip_normals`]).
+    pub skip_normals: bool,
 }
 
 impl MeshSet {
+    /// An empty set whose buckets skip normal evaluation when `skip_normals`
+    /// (the caller drops normals before using the mesh).
+    pub fn new(skip_normals: bool) -> MeshSet {
+        MeshSet {
+            parts: Vec::new(),
+            skip_normals,
+        }
+    }
+
+    /// An empty set with this one's settings — for sub-results that are
+    /// appended back into it.
+    pub fn empty_like(&self) -> MeshSet {
+        MeshSet::new(self.skip_normals)
+    }
+
     pub fn bucket(&mut self, color: Option<[f32; 4]>) -> &mut TriMesh {
         let key = color.map(quantize_color);
         if let Some(i) = self
@@ -469,7 +500,13 @@ impl MeshSet {
         {
             return &mut self.parts[i].1;
         }
-        self.parts.push((color, TriMesh::default()));
+        self.parts.push((
+            color,
+            TriMesh {
+                skip_normals: self.skip_normals,
+                ..Default::default()
+            },
+        ));
         &mut self.parts.last_mut().unwrap().1
     }
 
@@ -650,10 +687,14 @@ impl MeshSet {
                     normals,
                     indices,
                     lines,
+                    skip_normals: false,
                 },
             ));
         }
-        Some(MeshSet { parts })
+        Some(MeshSet {
+            parts,
+            skip_normals: false,
+        })
     }
 
     pub fn merged(&self) -> TriMesh {

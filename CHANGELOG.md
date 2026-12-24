@@ -6,6 +6,47 @@ version at release time. See CLAUDE.md for the rule.
 
 Entries from before the stable pilot (0.26.1) have been removed.
 
+- **2026.12.20** (>0.26.22):
+  Import speed and memory, same output: every change below cooks byte-identical
+  `.tdp` files (checked against the previous binaries on every sample). One
+  known exception, not caused by these changes: an IFC file whose spatial tree
+  has more than one parentless node (e.g. a project AND a site without a link
+  between them) gets its root picked by ifc-lite from a hash map, so any rebuild
+  of the IFC module may swap which one becomes the root. ifc-lite looks for
+  `IfcProject` case-sensitively while files write `IFCPROJECT`; the fix belongs
+  upstream.
+  Cooker (all imports): each draw range's meshlets go straight into their
+  colour group instead of every range being collected and then copied (which
+  held the group's meshlet data twice), the per-range working buffers are
+  reused, and the vertex codec gives back its worst-case buffer slack as soon
+  as a stream is encoded. The coarse pass's progress no longer stalls on ranges
+  it drops as too small.
+  NWD: the container scan reads through one sliding window instead of
+  re-reading overlapping pieces, chunk classification streams each chunk
+  instead of decompressing it whole, and the hierarchy keeps node names in one
+  string pool and inherited colours on its walk stack. Setup that every shard
+  repeats is ~5% faster; peak memory on a large model drops ~10–20% per worker.
+  RVM: buffered reads (one 1 MB buffer instead of tens of thousands of small
+  reads), cheaper vertex welding and colour bucketing, and primitives freed as
+  they are flattened — ~20–25% faster and up to ~20% less peak memory on the
+  bundled samples.
+  STEP: the read cache in front of the file now holds 1024 small pages instead
+  of 16 large ones (a face's records are scattered across the file, so big
+  pages were re-read over and over — hundreds of GB through the read callback
+  for a model of about a hundred MB); the index scan stops shifting its buffer on every record;
+  the file's angle unit is looked up once instead of per face; normals that the
+  cook drops anyway are no longer evaluated; B-spline evaluation and the
+  triangulation's maps allocate less. Large models import several times faster
+  — up to ~9× on models of a few hundred MB, where the old cache spent most of
+  the run re-reading the file — and the biggest ones peak ~15% lower.
+  IFC: the source file is freed as soon as the hierarchy is built and the JS
+  copy right after it reaches the worker; meshes are mapped and dropped batch
+  by batch instead of all being kept until the end, and handed to the cooker
+  without a copy or an axis-flip pass; property sets and layers that the import
+  never uses are no longer extracted. Peak memory drops 20–60% where the
+  importer sets it (e.g. 848 → 661 MB on a 3.5 M-triangle model). Progress now
+  moves during geometry processing instead of jumping straight to 95%.
+
 - **2026.12.18** (>0.26.21):
   Tests: the camera tests' stand-in `window` gains `getSelection`, which a
   canvas press now calls to drop a dragged-in text selection — five orbit /

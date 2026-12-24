@@ -11,14 +11,18 @@ use crate::instancing::tessellate_local;
 use crate::linalg::Mat3x4f;
 use crate::rvm_parser::{BBox3, MetaNode};
 use serde_json::{Value, json};
+use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet};
 
+/// `remap` slot not yet assigned a compacted vertex index.
+const UNMAPPED: u32 = u32::MAX;
+
 // ── meshopt wrappers, gated behind the `optimize` feature ────────────────────
-// Native (cli/capi) build with `optimize` on (default); the wasm shell builds
-// `--no-default-features`, dropping the C++ meshoptimizer.
-// Without it, weld + degenerate cull + compaction still run (pure Rust); only the
-// simplify and vertex-cache-reorder passes are skipped — output stays geometrically
-// identical at the default `--meshopt-target-error 0` (just a different vertex order).
+// On by default natively (cli/capi); the shipped wasm unit enables it too
+// (rvm-wasm's `optimize` feature, see scripts/wasm-units.mjs). Without it, weld +
+// degenerate cull + compaction still run (pure Rust); only the simplify and
+// vertex-cache-reorder passes are skipped — output stays geometrically identical at
+// the default `--meshopt-target-error 0` (just a different vertex order).
 
 /// Simplify `indices` toward `len*threshold` (exact target + LockBorder, matching C++).
 #[cfg(feature = "optimize")]
@@ -108,13 +112,13 @@ fn rotate_z_up_to_y_up(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
 /// One merged, single-colour node captured straight out of the merged build —
 /// the same buffers the GLB would have carried, without the glTF wrapper.
 ///
-/// `positions` are glTF-space (**Y-up**, xyz triples): the merged build rotates
+/// `positions` are glTF-space (**Y-up**): the merged build rotates
 /// Z-up → Y-up while flattening, and the cooker bridge rotates back with the
 /// same `[x, -z, y]` it applies when reading these buffers out of a GLB. Keeping
 /// the round trip means the direct path and the GLB path cook identical bytes.
 pub struct MergedNodeData {
     pub color_with_alpha: u32,
-    pub positions: Vec<f32>,
+    pub positions: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
     /// `(id, index_start, index_count)` per item inside this node.
     pub draw_ranges: Vec<(u32, u32, u32)>,
@@ -132,9 +136,10 @@ pub struct GlbWriter;
 
 impl GlbWriter {
     /// Build GLB bytes for one "root" export.
-    /// `nodes`: all MetaNodes in this root
+    /// `nodes`: all MetaNodes in this root — pruned (`remove_empty`) and drained:
+    /// each node's primitives are dropped once copied into the merged buffers
     /// `colors`: ordered list of unique colors
-    /// Returns (glb_bytes, filename_base, bbox)
+    /// Returns (glb_bytes, bbox)
     pub fn build(
         nodes: &mut HashMap<u32, MetaNode>,
         colors: &[u32],
@@ -159,7 +164,9 @@ impl GlbWriter {
 
     /// The merged build WITHOUT the glTF wrapper: same geometry, dedup, meshopt
     /// and draw ranges, handed back in memory for a direct cook. Skips the
-    /// buffer/accessor/JSON work entirely — nothing is serialised.
+    /// buffer/accessor/JSON work entirely — nothing is serialised. Drains
+    /// `nodes` like [`Self::build`] and also moves their names into the
+    /// hierarchy, so all the caller has left to do with them is drop them.
     pub fn build_merged(
         nodes: &mut HashMap<u32, MetaNode>,
         colors: &[u32],
@@ -247,17 +254,34 @@ impl GlbWriter {
         let mut sorted_ids: Vec<u32> = nodes.keys().copied().collect();
         sorted_ids.sort();
 
+        // Each colour's nodes (with primitives), in `sorted_ids` order — bucketed
+        // once so the per-colour passes below walk only their own nodes.
+        let mut ids_by_color: HashMap<u32, Vec<u32>> = HashMap::new();
+        for id in &sorted_ids {
+            let node = &nodes[id];
+            if !node.primitives.is_empty() {
+                ids_by_color
+                    .entry(node.color_with_alpha)
+                    .or_default()
+                    .push(*id);
+            }
+        }
+
+        // Weld scratch, reused across nodes and colours (cleared, never iterated,
+        // so the hasher cannot affect output order).
+        let mut key_map: FxHashMap<(i64, i64, i64), u32> = FxHashMap::default();
+        let mut remap: Vec<u32> = Vec::new();
+
         for &color in colors {
+            let color_ids: &[u32] = ids_by_color.get(&color).map_or(&[], Vec::as_slice);
+
             // ── compute draw ranges & collect sizes per color ─────────────
             let mut start_cursor = 0u32;
             let mut tri_size = 0usize;
             let mut vert_size = 0usize;
 
-            for id in &sorted_ids {
+            for id in color_ids {
                 let node = nodes.get_mut(id).unwrap();
-                if node.color_with_alpha != color || node.primitives.is_empty() {
-                    continue;
-                }
                 node.start = start_cursor;
                 node.count = 0;
                 for p in &node.primitives {
@@ -275,22 +299,16 @@ impl GlbWriter {
             println!("Adding mesh with color id: {}", color);
 
             // ── flatten all triangulation data ────────────────────────────
+            // The primitives are dropped as they are copied: from here on the
+            // colour lives in the flat buffers and each node's start/count.
             let mut raw_indices: Vec<u32> = Vec::with_capacity(tri_size);
-            let mut raw_positions: Vec<f32> = Vec::with_capacity(vert_size);
+            let mut raw_positions: Vec<[f32; 3]> = Vec::with_capacity(vert_size / 3);
             let mut offset = 0u32;
             let mut max_index = 0u32;
 
-            let mut min = [f32::MAX; 3];
-            let mut max = [f32::MIN; 3];
-            let mut first = true;
-
-            for id in &sorted_ids {
-                let node = nodes.get(id).unwrap();
-                if node.color_with_alpha != color || node.primitives.is_empty() {
-                    continue;
-                }
-
-                for prim in &node.primitives {
+            for id in color_ids {
+                let node = nodes.get_mut(id).unwrap();
+                for prim in std::mem::take(&mut node.primitives) {
                     for &idx in &prim.indices {
                         let shifted = idx + offset;
                         if shifted > max_index {
@@ -300,50 +318,23 @@ impl GlbWriter {
                     }
                     offset = max_index + 1;
 
-                    let vn = prim.vertices_n as usize;
-                    for i in 0..vn {
-                        let u = i * 3;
-                        let (rx, ry, rz) = rotate_z_up_to_y_up(
-                            prim.vertices[u],
-                            prim.vertices[u + 1],
-                            prim.vertices[u + 2],
-                        );
-                        if first {
-                            min = [rx, ry, rz];
-                            max = [rx, ry, rz];
-                            first = false;
-                        }
-                        for k in 0..3 {
-                            let v = [rx, ry, rz][k];
-                            if v < min[k] {
-                                min[k] = v;
-                            }
-                            if v > max[k] {
-                                max[k] = v;
-                            }
-                        }
-                        raw_positions.push(rx);
-                        raw_positions.push(ry);
-                        raw_positions.push(rz);
+                    for v in prim.vertices[..prim.vertices_n as usize * 3].chunks_exact(3) {
+                        let (rx, ry, rz) = rotate_z_up_to_y_up(v[0], v[1], v[2]);
+                        raw_positions.push([rx, ry, rz]);
                     }
                 }
             }
 
             // ── dedup (precision-keyed) + optional meshopt simplify + cache optimise ──
             let (final_indices, final_positions, vert_count) = if cleanup_positions {
-                let mut new_positions: Vec<f32> = Vec::new();
+                let mut new_positions: Vec<[f32; 3]> = Vec::new();
                 let mut new_indices: Vec<u32> = Vec::new();
-                let mut new_starts: HashMap<u32, u32> = HashMap::new();
-                let mut new_counts: HashMap<u32, u32> = HashMap::new();
 
                 // Scale factor for precision-keyed dedup — same as C++ generate_position_id()
                 let scale = 10i64.pow(cleanup_precision as u32);
 
-                for id in &sorted_ids {
-                    let node = nodes.get(id).unwrap();
-                    if node.color_with_alpha != color || node.primitives.is_empty() {
-                        continue;
-                    }
+                for id in color_ids {
+                    let node = nodes.get_mut(id).unwrap();
 
                     let local_start = node.start as usize;
                     let local_end = (node.start + node.count) as usize;
@@ -355,35 +346,26 @@ impl GlbWriter {
                     // trunc each coordinate to `cleanup_precision` decimal places and
                     // uses a (i64,i64,i64) key to merge near-coincident vertices.
                     // This is what closes seams between adjacent tessellated primitives.
-                    let mut key_map: HashMap<(i64, i64, i64), u32> = HashMap::new();
-                    let mut dedup_positions: Vec<f32> = Vec::new();
-                    let mut dedup_indices: Vec<u32> = Vec::new();
+                    key_map.clear();
+                    let mut dedup_positions: Vec<[f32; 3]> = Vec::new();
+                    let mut dedup_indices: Vec<u32> = Vec::with_capacity(local_end - local_start);
 
-                    for i in local_start..local_end {
-                        let vi = raw_indices[i] as usize * 3;
-                        let (x, y, z) = (
-                            raw_positions[vi],
-                            raw_positions[vi + 1],
-                            raw_positions[vi + 2],
-                        );
+                    for &raw in &raw_indices[local_start..local_end] {
+                        let [x, y, z] = raw_positions[raw as usize];
                         let key = (
                             (x * scale as f32).trunc() as i64,
                             (y * scale as f32).trunc() as i64,
                             (z * scale as f32).trunc() as i64,
                         );
-                        if let Some(&existing) = key_map.get(&key) {
-                            dedup_indices.push(existing);
-                        } else {
-                            let new_idx = (dedup_positions.len() / 3) as u32;
-                            key_map.insert(key, new_idx);
-                            dedup_indices.push(new_idx);
-                            dedup_positions.push(x);
-                            dedup_positions.push(y);
-                            dedup_positions.push(z);
+                        let next_idx = dedup_positions.len() as u32;
+                        let idx = *key_map.entry(key).or_insert(next_idx);
+                        if idx == next_idx {
+                            dedup_positions.push([x, y, z]);
                         }
+                        dedup_indices.push(idx);
                     }
 
-                    let vert_count_dedup = dedup_positions.len() / 3;
+                    let vert_count_dedup = dedup_positions.len();
                     if dedup_indices.is_empty() || vert_count_dedup == 0 {
                         continue;
                     }
@@ -392,7 +374,7 @@ impl GlbWriter {
                     let simplified = if meshopt_threshold < 1.0 && dedup_indices.len() >= 3 {
                         meshopt_simplify(
                             &dedup_indices,
-                            &dedup_positions,
+                            dedup_positions.as_flattened(),
                             meshopt_threshold,
                             meshopt_target_error,
                         )
@@ -401,7 +383,8 @@ impl GlbWriter {
                     };
 
                     // ── Step 3: drop degenerate/sliver triangles (C++ cleanDegenerateTriangles) ──
-                    let cleaned = clean_degenerate_triangles(&dedup_positions, &simplified);
+                    let cleaned =
+                        clean_degenerate_triangles(dedup_positions.as_flattened(), &simplified);
 
                     // ── Step 4: cache-optimise, then compact to ONLY the referenced vertices ──
                     // (C++'s second position_index_map pass — drops verts orphaned by
@@ -412,48 +395,32 @@ impl GlbWriter {
                         meshopt_cache(&cleaned, vert_count_dedup)
                     };
 
-                    new_starts.insert(*id, new_indices.len() as u32);
-                    let mut remap: HashMap<u32, u32> = HashMap::new();
+                    let new_start = new_indices.len() as u32;
+                    remap.clear();
+                    remap.resize(vert_count_dedup, UNMAPPED);
                     for &idx in &optimized {
-                        let g = *remap.entry(idx).or_insert_with(|| {
-                            let n = (new_positions.len() / 3) as u32;
-                            let v = idx as usize * 3;
-                            new_positions.extend_from_slice(&dedup_positions[v..v + 3]);
-                            n
-                        });
-                        new_indices.push(g);
+                        let slot = &mut remap[idx as usize];
+                        if *slot == UNMAPPED {
+                            *slot = new_positions.len() as u32;
+                            new_positions.push(dedup_positions[idx as usize]);
+                        }
+                        new_indices.push(*slot);
                     }
-                    new_counts.insert(*id, new_indices.len() as u32 - new_starts[id]);
+                    node.start = new_start;
+                    node.count = new_indices.len() as u32 - new_start;
                 }
 
-                // Update node draw ranges
-                for (id, node) in nodes.iter_mut() {
-                    if node.color_with_alpha == color && !node.primitives.is_empty() {
-                        if let Some(&s) = new_starts.get(id) {
-                            node.start = s;
-                        }
-                        if let Some(&c) = new_counts.get(id) {
-                            node.count = c;
-                        }
-                    }
-                }
-
-                let vc = new_positions.len() / 3;
+                let vc = new_positions.len();
                 (new_indices, new_positions, vc)
             } else {
-                let vc = raw_positions.len() / 3;
+                let vc = raw_positions.len();
                 (raw_indices, raw_positions, vc)
             };
 
             // Recompute min/max after dedup
             let (mut fx_min, mut fy_min, mut fz_min) = (f32::MAX, f32::MAX, f32::MAX);
             let (mut fx_max, mut fy_max, mut fz_max) = (f32::MIN, f32::MIN, f32::MIN);
-            for i in 0..vert_count {
-                let (x, y, z) = (
-                    final_positions[i * 3],
-                    final_positions[i * 3 + 1],
-                    final_positions[i * 3 + 2],
-                );
+            for &[x, y, z] in &final_positions[..vert_count] {
                 if x < fx_min {
                     fx_min = x;
                 }
@@ -488,17 +455,12 @@ impl GlbWriter {
             // ── direct (GLB-free) path: capture the merged node and skip
             //    every buffer / accessor / JSON step below ────────────────
             if !want_glb {
-                let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
-                for id in &sorted_ids {
-                    let node = nodes.get(id).unwrap();
-                    if node.color_with_alpha != color
-                        || node.primitives.is_empty()
-                        || node.count == 0
-                    {
-                        continue;
-                    }
-                    ranges.push((node.id, node.start, node.count));
-                }
+                let ranges: Vec<(u32, u32, u32)> = color_ids
+                    .iter()
+                    .map(|id| &nodes[id])
+                    .filter(|node| node.count != 0)
+                    .map(|node| (node.id, node.start, node.count))
+                    .collect();
                 merged_nodes.push(MergedNodeData {
                     color_with_alpha: color,
                     positions: final_positions,
@@ -517,7 +479,7 @@ impl GlbWriter {
             let bv1_len = bin.len() - bv1_offset;
 
             let bv2_offset = bin.len();
-            for &v in &final_positions {
+            for &v in final_positions.as_flattened() {
                 bin.extend_from_slice(&v.to_le_bytes());
             }
             let bv2_len = bin.len() - bv2_offset;
@@ -587,9 +549,9 @@ impl GlbWriter {
 
             // ── draw_ranges extras ────────────────────────────────────────
             let mut record = serde_json::Map::new();
-            for id in &sorted_ids {
-                let node = nodes.get(id).unwrap();
-                if node.color_with_alpha != color || node.primitives.is_empty() || node.count == 0 {
+            for id in color_ids {
+                let node = &nodes[id];
+                if node.count == 0 {
                     continue;
                 }
                 record.insert(node.id.to_string(), json!([node.start, node.count]));
@@ -605,11 +567,12 @@ impl GlbWriter {
         // ── hierarchy: `(id, name, parent)` for the direct path, the
         //    `id_hierarchy` extra for the GLB ──────────────────────────────
         if !want_glb {
+            // The names move into the hierarchy: the caller is done with them.
             let hierarchy = sorted_ids
                 .iter()
                 .map(|id| {
-                    let node = nodes.get(id).unwrap();
-                    (node.id, node.name.clone(), node.parent_id)
+                    let node = nodes.get_mut(id).unwrap();
+                    (node.id, std::mem::take(&mut node.name), node.parent_id)
                 })
                 .collect();
             let merged = MergedData {
@@ -757,7 +720,9 @@ impl GlbWriter {
                 // Triangulate this shape once, building its shared accessors.
                 if !shape_geo.contains_key(&key) {
                     match build_shape_geo(
-                        &prim.shape,
+                        prim.shape
+                            .as_ref()
+                            .expect("instanced modes keep every primitive's shape"),
                         tolerance,
                         line_width,
                         prim.world_transform.get_scale(),
@@ -979,7 +944,9 @@ impl GlbWriter {
                 let key = prim.shape_key;
                 if !shape_geo.contains_key(&key) {
                     match build_shape_geo(
-                        &prim.shape,
+                        prim.shape
+                            .as_ref()
+                            .expect("instanced modes keep every primitive's shape"),
                         tolerance,
                         line_width,
                         prim.world_transform.get_scale(),
@@ -1395,7 +1362,7 @@ fn weld_and_simplify(positions: &[f32], indices: &[u32], c: &Cleanup) -> (Vec<f3
     // Step 1: precision-keyed weld (trunc coords to `cleanup_precision` decimals).
     let (mut pos, mut idx) = if c.cleanup_positions {
         let scale = 10i64.pow(c.cleanup_precision as u32) as f32;
-        let mut key_map: HashMap<(i64, i64, i64), u32> = HashMap::new();
+        let mut key_map: FxHashMap<(i64, i64, i64), u32> = FxHashMap::default();
         let mut new_pos: Vec<f32> = Vec::new();
         let mut new_idx: Vec<u32> = Vec::with_capacity(indices.len());
         for &i in indices {
@@ -1431,16 +1398,16 @@ fn weld_and_simplify(positions: &[f32], indices: &[u32], c: &Cleanup) -> (Vec<f3
     // (a vertex-fetch optimise that also drops verts simplify/cleanup left unused).
     if !idx.is_empty() && !pos.is_empty() {
         idx = meshopt_cache(&idx, pos.len() / 3);
-        let mut remap: HashMap<u32, u32> = HashMap::new();
+        let mut remap: Vec<u32> = vec![UNMAPPED; pos.len() / 3];
         let mut cpos: Vec<f32> = Vec::new();
         for i in idx.iter_mut() {
-            let ni = *remap.entry(*i).or_insert_with(|| {
-                let n = (cpos.len() / 3) as u32;
+            let slot = &mut remap[*i as usize];
+            if *slot == UNMAPPED {
+                *slot = (cpos.len() / 3) as u32;
                 let v = *i as usize * 3;
                 cpos.extend_from_slice(&pos[v..v + 3]);
-                n
-            });
-            *i = ni;
+            }
+            *i = *slot;
         }
         pos = cpos;
     }

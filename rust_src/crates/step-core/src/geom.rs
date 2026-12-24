@@ -353,31 +353,93 @@ impl BSplineSurface {
         let ((u0, u1), (v0, v1)) = self.domain();
         let u = u.clamp(u0, u1);
         let v = v.clamp(v0, v1);
-        let (ku, nu_basis) = basis_funs(self.deg_u, &self.knots_u, self.nu, u);
-        let (kv, nv_basis) = basis_funs(self.deg_v, &self.knots_v, self.nv, v);
         let mut acc = [0.0f64; 4];
-        for (a, bu) in nu_basis.iter().enumerate() {
-            let iu = ku - self.deg_u + a;
-            for (b, bv) in nv_basis.iter().enumerate() {
-                let iv = kv - self.deg_v + b;
-                let idx = iu * self.nv + iv;
-                let w = self.weights.as_ref().map(|w| w[idx]).unwrap_or(1.0);
-                let c = self.cps[idx];
-                let f = bu * bv * w;
-                acc[0] += f * c.x;
-                acc[1] += f * c.y;
-                acc[2] += f * c.z;
-                acc[3] += f;
-            }
-        }
+        with_basis(self.deg_u, &self.knots_u, self.nu, u, |ku, nu_basis| {
+            with_basis(self.deg_v, &self.knots_v, self.nv, v, |kv, nv_basis| {
+                let mut add = |f: f64, c: V3| {
+                    acc[0] += f * c.x;
+                    acc[1] += f * c.y;
+                    acc[2] += f * c.z;
+                    acc[3] += f;
+                };
+                // one control-point row slice per u basis function; the
+                // weightless form skips the exact `* 1.0`
+                for (a, bu) in nu_basis.iter().enumerate() {
+                    let row = (ku - self.deg_u + a) * self.nv + kv - self.deg_v;
+                    let cps = &self.cps[row..row + nv_basis.len()];
+                    match &self.weights {
+                        Some(w) => {
+                            let w = &w[row..row + nv_basis.len()];
+                            for ((bv, c), w) in nv_basis.iter().zip(cps).zip(w) {
+                                add(bu * bv * w, *c);
+                            }
+                        }
+                        None => {
+                            for (bv, c) in nv_basis.iter().zip(cps) {
+                                add(bu * bv, *c);
+                            }
+                        }
+                    }
+                }
+            })
+        });
         let w = if acc[3].abs() < 1e-300 { 1.0 } else { acc[3] };
         v3(acc[0] / w, acc[1] / w, acc[2] / w)
     }
 }
 
-/// Non-zero B-spline basis functions at parameter t (NURBS-book "BasisFuns").
-/// Returns (knot span index, deg+1 basis values).
-fn basis_funs(degree: usize, knots: &[f64], n_cps: usize, t: f64) -> (usize, Vec<f64>) {
+/// Degrees below this evaluate the basis in stack buffers; higher (rare in
+/// practice) fall back to the heap. B-spline points are evaluated millions of
+/// times per file, so the per-call allocations were a real cost.
+const STACK_BASIS: usize = 16;
+
+/// Run `f(span, basis)` with the non-zero B-spline basis functions at `t`
+/// (see [`basis_funs_in`]), using stack scratch for ordinary degrees.
+fn with_basis<R>(
+    degree: usize,
+    knots: &[f64],
+    n_cps: usize,
+    t: f64,
+    f: impl FnOnce(usize, &[f64]) -> R,
+) -> R {
+    let len = degree + 1;
+    if len <= STACK_BASIS {
+        let mut n = [0.0f64; STACK_BASIS];
+        let mut left = [0.0f64; STACK_BASIS];
+        let mut right = [0.0f64; STACK_BASIS];
+        let k = basis_funs_in(
+            degree,
+            knots,
+            n_cps,
+            t,
+            &mut n[..len],
+            &mut left[..len],
+            &mut right[..len],
+        );
+        f(k, &n[..len])
+    } else {
+        let mut n = vec![0.0f64; len];
+        let mut left = vec![0.0f64; len];
+        let mut right = vec![0.0f64; len];
+        let k = basis_funs_in(degree, knots, n_cps, t, &mut n, &mut left, &mut right);
+        f(k, &n)
+    }
+}
+
+/// Non-zero B-spline basis functions at parameter t (NURBS-book "BasisFuns")
+/// into `n` (deg+1 values; `left` / `right` are zeroed scratch of the same
+/// length). Returns the knot span index. The span search is linear on purpose:
+/// a malformed (non-monotone) knot vector must resolve to the same span as it
+/// always has.
+fn basis_funs_in(
+    degree: usize,
+    knots: &[f64],
+    n_cps: usize,
+    t: f64,
+    n: &mut [f64],
+    left: &mut [f64],
+    right: &mut [f64],
+) -> usize {
     let p = degree;
     let lo = p;
     let hi = n_cps; // valid spans: [p, n_cps)
@@ -386,9 +448,6 @@ fn basis_funs(degree: usize, knots: &[f64], n_cps: usize, t: f64) -> (usize, Vec
     while k + 1 < hi && !(t < knots[k + 1]) {
         k += 1;
     }
-    let mut n = vec![0.0f64; p + 1];
-    let mut left = vec![0.0f64; p + 1];
-    let mut right = vec![0.0f64; p + 1];
     n[0] = 1.0;
     for j in 1..=p {
         left[j] = t - knots[k + 1 - j];
@@ -402,7 +461,7 @@ fn basis_funs(degree: usize, knots: &[f64], n_cps: usize, t: f64) -> (usize, Vec
         }
         n[j] = saved;
     }
-    (k, n)
+    k
 }
 
 // ------------------------------------------------------------------ surfaces
@@ -1088,8 +1147,15 @@ pub fn bspline_curve_point(
     while k + 1 < hi && !(t < knots[k + 1]) {
         k += 1;
     }
-    // de Boor on homogeneous coords
-    let mut dx = vec![[0.0f64; 4]; p + 1];
+    // de Boor on homogeneous coords (stack scratch for ordinary degrees)
+    let mut stack = [[0.0f64; 4]; STACK_BASIS];
+    let mut heap = Vec::new();
+    let dx: &mut [[f64; 4]] = if p < STACK_BASIS {
+        &mut stack[..=p]
+    } else {
+        heap.resize(p + 1, [0.0f64; 4]);
+        &mut heap
+    };
     for j in 0..=p {
         let idx = k - p + j;
         let w = weights.map(|w| w[idx]).unwrap_or(1.0);

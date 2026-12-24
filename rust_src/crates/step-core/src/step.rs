@@ -116,6 +116,30 @@ impl EntityTable {
         }
     }
 
+    /// Called by the scan before inserting `id`, `scanned` bytes into a
+    /// `total`-byte file: when `id` is past the dense table's capacity, reserve
+    /// for the id the file will likely end on instead, extrapolated linearly
+    /// from the scan position (exporters number entities in file order). One
+    /// right-sized growth replaces a doubling chain whose last step overshoots
+    /// up to 2× while the old table is still alive — on a real file with
+    /// every fifth id used, a 57 MB table peaked at 170 MB. The estimate is
+    /// capped by what the dense table could ever hold before going sparse
+    /// (see [`Self::insert`]), so a stray huge id can't reserve the world.
+    pub fn reserve_for(&mut self, id: u32, scanned: usize, total: usize) {
+        let EntityTable::Dense { recs, count } = self else {
+            return;
+        };
+        let idx = id as usize;
+        if idx < recs.capacity() || idx > *count * DENSE_SLACK_FACTOR + DENSE_SLACK_MIN {
+            return;
+        }
+        let scale = |n: usize| (n as u128 * total as u128 / scanned.max(1) as u128) as usize;
+        let max_len = scale(*count + 1) * DENSE_SLACK_FACTOR + DENSE_SLACK_MIN;
+        let est = scale(idx + 1);
+        let want = (est + est / 16).min(max_len).max(idx + 1);
+        recs.reserve_exact(want - recs.len());
+    }
+
     /// Hand back the growth slack once the scan is done.
     pub fn shrink_to_fit(&mut self) {
         match self {
@@ -258,6 +282,9 @@ pub struct StepFile {
     type_lookup: HashMap<String, u32>,
     pub header_range: (usize, usize),
     pub warnings: Vec<String>,
+    /// [`crate::model::file_plane_angle_scale`], computed on first use: it
+    /// scans every complex entity, and cones / pcurves ask for it per face.
+    pub(crate) plane_angle_scale: std::sync::OnceLock<f64>,
 }
 
 impl StepFile {
@@ -291,6 +318,7 @@ impl StepFile {
             type_lookup: HashMap::new(),
             header_range: (0, 0),
             warnings: Vec::new(),
+            plane_angle_scale: std::sync::OnceLock::new(),
         };
         sf.index_streaming(progress)?;
         Ok(sf)
@@ -322,6 +350,7 @@ impl StepFile {
             type_lookup: HashMap::new(),
             header_range: (0, 0),
             warnings: Vec::new(),
+            plane_angle_scale: std::sync::OnceLock::new(),
         };
         sf.index()?;
         Ok(sf)
@@ -467,6 +496,7 @@ impl StepFile {
                 (self.intern(&tname), j + 1, close, close + 1)
             };
 
+            self.entities.reserve_for(id, i, n);
             self.entities.insert(
                 id,
                 EntityRec {
@@ -490,7 +520,7 @@ impl StepFile {
 
     /// Index a `Reader` source with a sliding window: read chunks through the
     /// handle, scan entities with the same lexer, grow the window when a record
-    /// spans the buffer end, and drop the consumed prefix after each entity so
+    /// spans the buffer end, and drop the consumed prefix (a chunk at a time) so
     /// peak memory is ~one entity + a chunk — never the whole file.
     fn index_streaming(&mut self, progress: &dyn ProgressSink) -> Result<(), String> {
         let input = match std::mem::take(&mut self.source) {
@@ -563,6 +593,7 @@ impl StepFile {
                 (self.intern(&tname), j + 1, close, close + 1)
             };
 
+            self.entities.reserve_for(id, i, total);
             self.entities.insert(
                 id,
                 EntityRec {
@@ -732,6 +763,7 @@ impl StepFile {
             type_lookup,
             header_range,
             warnings: Vec::new(),
+            plane_angle_scale: std::sync::OnceLock::new(),
         })
     }
 
@@ -1220,10 +1252,16 @@ impl<'a> Window<'a> {
         while self.base + self.buf.len() <= abs && self.grow() {}
     }
 
-    /// Drop buffered bytes before `abs` to bound memory.
+    /// Drop buffered bytes before `abs` to bound memory. Compacting memmoves
+    /// the whole buffered tail — which [`Window::skip_ws_comments`] keeps a
+    /// chunk ahead — so it waits until the consumed prefix is a chunk or half
+    /// the buffer: per record (~50 bytes) it would move ~64 KB each time.
     fn advance_base(&mut self, abs: usize) {
         if abs > self.base {
             let cut = (abs - self.base).min(self.buf.len());
+            if cut < WIN_CHUNK && cut * 2 < self.buf.len() {
+                return;
+            }
             self.buf.drain(0..cut);
             self.base += cut;
             // `drain` frees length but not capacity, so a single very large

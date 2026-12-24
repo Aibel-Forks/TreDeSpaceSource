@@ -12,13 +12,14 @@ crate-type = ["cdylib", "rlib"]
 default = []
 # Compile the C++ meshoptimizer into the wasm bundle (vertex-cache reorder + simplify),
 # for byte-parity with the native build. Needs `clang` on the build machine — the meshopt
-# crate ships freestanding `include_wasm32` headers, so NO WASI SDK / sysroot is required
-# Off by default so the demo builds without a C toolchain.
+# crate ships freestanding `include_wasm32` headers, so NO WASI SDK / sysroot is required.
+# Off by default so a bare `cargo build` needs no C toolchain; the shipped rvm2glb unit
+# is built WITH it (scripts/wasm-units.mjs).
 optimize = ["rvm-core/optimize"]
 
 [dependencies]
-# meshopt is dropped by default in the browser build; enable the
-# `optimize` feature (and have clang installed) to compile it in.
+# meshopt stays out unless the `optimize` feature above turns it back on (the
+# shipped unit does; it needs clang installed).
 rvm-core = { path = "../rvm-core", default-features = false }
 # Direct cook: RVM → merged model → .tdp, skipping the GLB round trip.
 cooker-core = { path = "../cooker-core" }

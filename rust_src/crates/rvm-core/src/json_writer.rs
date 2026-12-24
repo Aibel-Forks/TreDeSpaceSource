@@ -57,13 +57,17 @@ fn node_value(id: u32, root_id: u32, nodes: &HashMap<u32, MetaNode>) -> Value {
 }
 
 fn prim_value(p: &NodePrim) -> Value {
+    let shape = p
+        .shape
+        .as_ref()
+        .expect("the JSON extract keeps every primitive's shape");
     json!({
         "type": p.geo_type.as_str(),
-        "kind": p.shape.kind().as_str(),
+        "kind": shape.kind().as_str(),
         "opacity": p.opacity,
         // RVM column-major 3×4 transform: col0, col1, col2, translation (12 floats).
         "matrix": p.world_transform.data,
-        "params": shape_params(&p.shape),
+        "params": shape_params(shape),
     })
 }
 
@@ -203,12 +207,11 @@ mod tests {
             opacity: 100,
             geo_type,
             vertices: Vec::new(),
-            normals: Vec::new(),
             indices: Vec::new(),
             vertices_n: 0,
             triangles_n: 0,
             world_transform: Mat3x4f::identity(),
-            shape,
+            shape: Some(shape),
             shape_key: 0,
         }
     }

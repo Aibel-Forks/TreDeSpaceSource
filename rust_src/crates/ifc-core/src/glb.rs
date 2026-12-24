@@ -577,13 +577,13 @@ pub struct HierNode {
 /// One merged, single-colour node captured out of the merged build — the same
 /// buffers the GLB would have carried, without the glTF wrapper.
 ///
-/// `positions` are glTF space (**Y-up**, xyz triples), because the merged build
-/// bakes IFC Z-up → Y-up while flattening; the cooker bridge rotates back with
-/// the same `[x, -z, y]` it applies when reading a GLB, so the direct path and
-/// the GLB path cook identical bytes.
+/// `positions` stay in the source frame (**IFC Z-up**, what the cooker wants).
+/// The GLB bakes Z-up → Y-up as `[x, z, -y]` and the cooker undoes it with
+/// `[x, -z, y]` when reading one; both are exact sign flips, so skipping the
+/// round trip here leaves the cooked bytes identical.
 pub struct MergedNodeData {
     pub base_color: [f32; 4],
-    pub positions: Vec<f32>,
+    pub positions: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
     /// `(id, index_start, index_count)` per item inside this node.
     pub draw_ranges: Vec<(u32, u32, u32)>,
@@ -596,37 +596,105 @@ pub struct MergedData {
     pub hierarchy: Vec<(u32, String, Option<u32>)>,
 }
 
+/// One colour part: one colour of one element, emitted contiguously so it gets one
+/// draw range. `meshes` index the caller's mesh slice.
+struct Part {
+    id: u32,
+    meshes: Vec<usize>,
+}
+
+/// The merged layout both tails share: which meshes land in which colour node, in
+/// which order, under which draw-range id — plus the `id_hierarchy` it implies.
+struct MergedPlan {
+    /// Colour keys in first-seen order; output node `N` is `order[N]`.
+    order: Vec<[u32; 4]>,
+    groups: HashMap<[u32; 4], Vec<Part>>,
+    /// `{id: [name, parent]}`, `"*"` for a root.
+    id_hierarchy: serde_json::Map<String, Value>,
+}
+
 /// The merged build WITHOUT the glTF wrapper: same grouping, colour parts and
 /// draw ranges, handed back in memory for a direct cook. Nothing is serialised.
-pub fn build_merged(meshes: &[Mesh], hierarchy: &[HierNode]) -> Result<MergedData, String> {
-    let (_, merged) = write_merged_inner(meshes, hierarchy, false)?;
-    merged.ok_or_else(|| "merged build produced no data".to_string())
-}
-
-/// Write `meshes` as a single-file GLB (`merged` mode), matching rvm2glb's merged output
-/// shape exactly so web3d viewers built against it work unchanged:
 ///
-/// - **No wrapper node**: the Z-up→Y-up rotation is baked into the vertex data
-///   (`v → (x, z, −y)`), and the colour mesh nodes ARE the scene nodes — glTF node `N` is
-///   colour `N`, named `node<N>`.
-/// - `asset.extras.web3dversion = 2`
-/// - `scene.extras.id_hierarchy = { "<id>": [name, parent] }` where `parent` is `"*"` for a
-///   root, else the parent id as a string. Built from `hierarchy` (the IFC spatial tree);
-///   any mesh whose id isn't in the tree is added flat (`parent = "*"`).
-/// - `scene.extras.draw_ranges_node<N> = { "<express_id>": [index_start, index_count] }`
-///   giving each element's slice of glTF node `N`'s index buffer.
-pub fn write_merged(meshes: &[Mesh], hierarchy: &[HierNode]) -> Result<Vec<u8>, String> {
-    write_merged_inner(meshes, hierarchy, true).map(|(glb, _)| glb)
+/// Takes the meshes BY VALUE and drops each one as soon as it is copied into its
+/// colour node (whose buffers are reserved at their exact final size), so the
+/// source meshes and the merged buffers never both hold the whole model.
+pub fn build_merged(meshes: Vec<Mesh>, hierarchy: &[HierNode]) -> Result<MergedData, String> {
+    let plan = plan_merged(&meshes, hierarchy);
+    let mut pool: Vec<Option<Mesh>> = meshes.into_iter().map(Some).collect();
+    let mut merged_nodes: Vec<MergedNodeData> = Vec::with_capacity(plan.order.len());
+
+    for key in plan.order.iter() {
+        let parts = &plan.groups[key];
+        let (vertex_count, index_count) = parts
+            .iter()
+            .flat_map(|part| part.meshes.iter())
+            .filter_map(|&mi| pool[mi].as_ref())
+            .fold((0usize, 0usize), |(v, i), m| {
+                (v + m.positions.len() / 3, i + m.indices.len())
+            });
+        let mut positions: Vec<[f32; 3]> = Vec::with_capacity(vertex_count);
+        let mut indices: Vec<u32> = Vec::with_capacity(index_count);
+        let mut draw_ranges = serde_json::Map::new();
+
+        for part in parts {
+            let start = indices.len() as u32;
+            for &mi in &part.meshes {
+                let m = pool[mi]
+                    .take()
+                    .ok_or_else(|| "merged build: mesh placed in two parts".to_string())?;
+                let base = positions.len() as u32;
+                positions.extend(m.positions.chunks_exact(3).map(|p| [p[0], p[1], p[2]]));
+                indices.extend(m.indices.iter().map(|&idx| base + idx));
+            }
+            let count = indices.len() as u32 - start;
+            draw_ranges.insert(part.id.to_string(), serde_json::json!([start, count]));
+        }
+
+        // The ranges go through the same JSON map as the GLB's extras, so they come
+        // out in the same (map) order the GLB path hands the cooker.
+        merged_nodes.push(MergedNodeData {
+            base_color: unkey_color(*key),
+            positions,
+            indices,
+            draw_ranges: draw_ranges
+                .iter()
+                .map(|(id, v)| {
+                    let a = v.as_array().expect("draw range is [start, count]");
+                    (
+                        id.parse::<u32>().expect("draw range key is a u32 id"),
+                        a[0].as_u64().unwrap_or(0) as u32,
+                        a[1].as_u64().unwrap_or(0) as u32,
+                    )
+                })
+                .collect(),
+        });
+    }
+
+    // `id_hierarchy` is the authority (it gained flat entries and the synthetic
+    // colour-part children while grouping) — decode it back.
+    let hierarchy = plan
+        .id_hierarchy
+        .iter()
+        .filter_map(|(id, v)| {
+            let a = v.as_array()?;
+            let name = a[0].as_str()?.to_string();
+            let parent = a[1].as_str()?;
+            let parent_id = (parent != "*")
+                .then(|| parent.parse::<u32>().ok())
+                .flatten();
+            Some((id.parse::<u32>().ok()?, name, parent_id))
+        })
+        .collect();
+    Ok(MergedData {
+        nodes: merged_nodes,
+        hierarchy,
+    })
 }
 
-/// Shared body: `want_glb` picks the tail — serialise a GLB, or hand the merged
-/// buffers back for a direct cook.
-fn write_merged_inner(
-    meshes: &[Mesh],
-    hierarchy: &[HierNode],
-    want_glb: bool,
-) -> Result<(Vec<u8>, Option<MergedData>), String> {
-    let mut merged_nodes: Vec<MergedNodeData> = Vec::new();
+/// Group `meshes` for the merged layout (see [`write_merged`]): elements in first-seen
+/// order, each split into one part per colour, parts gathered per colour node.
+fn plan_merged(meshes: &[Mesh], hierarchy: &[HierNode]) -> MergedPlan {
     // Group submeshes by element (express id), first-seen order.
     let mut elem_order: Vec<u32> = Vec::new();
     let mut elem_meshes: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -668,10 +736,6 @@ fn write_merged_inner(
     // multi-colour element (e.g. a window's frame + glass) becomes a tree CONTAINER whose
     // colour parts are child nodes — selecting the element then highlights every part,
     // while each part keeps its own colour and lives in exactly one colour node.
-    struct Part {
-        id: u32,
-        meshes: Vec<usize>,
-    }
     let mut order: Vec<[u32; 4]> = Vec::new();
     let mut groups: HashMap<[u32; 4], Vec<Part>> = HashMap::new();
     for &eid in &elem_order {
@@ -720,6 +784,31 @@ fn write_merged_inner(
             groups.get_mut(ck).unwrap().push(part);
         }
     }
+    MergedPlan {
+        order,
+        groups,
+        id_hierarchy,
+    }
+}
+
+/// Write `meshes` as a single-file GLB (`merged` mode), matching rvm2glb's merged output
+/// shape exactly so web3d viewers built against it work unchanged:
+///
+/// - **No wrapper node**: the Z-up→Y-up rotation is baked into the vertex data
+///   (`v → (x, z, −y)`), and the colour mesh nodes ARE the scene nodes — glTF node `N` is
+///   colour `N`, named `node<N>`.
+/// - `asset.extras.web3dversion = 2`
+/// - `scene.extras.id_hierarchy = { "<id>": [name, parent] }` where `parent` is `"*"` for a
+///   root, else the parent id as a string. Built from `hierarchy` (the IFC spatial tree);
+///   any mesh whose id isn't in the tree is added flat (`parent = "*"`).
+/// - `scene.extras.draw_ranges_node<N> = { "<express_id>": [index_start, index_count] }`
+///   giving each element's slice of glTF node `N`'s index buffer.
+pub fn write_merged(meshes: &[Mesh], hierarchy: &[HierNode]) -> Result<Vec<u8>, String> {
+    let MergedPlan {
+        order,
+        groups,
+        id_hierarchy,
+    } = plan_merged(meshes, hierarchy);
 
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views: Vec<Value> = Vec::new();
@@ -763,28 +852,6 @@ fn write_merged_inner(
             }
             let count = indices.len() as u32 - start;
             draw_ranges.insert(part.id.to_string(), serde_json::json!([start, count]));
-        }
-
-        // Direct (GLB-free) path: keep the buffers, skip every accessor /
-        // bufferView / material / JSON step below.
-        if !want_glb {
-            merged_nodes.push(MergedNodeData {
-                base_color: unkey_color(*key),
-                positions,
-                indices,
-                draw_ranges: draw_ranges
-                    .iter()
-                    .map(|(id, v)| {
-                        let a = v.as_array().expect("draw range is [start, count]");
-                        (
-                            id.parse::<u32>().expect("draw range key is a u32 id"),
-                            a[0].as_u64().unwrap_or(0) as u32,
-                            a[1].as_u64().unwrap_or(0) as u32,
-                        )
-                    })
-                    .collect(),
-            });
-            continue;
         }
 
         let vertex_count = positions.len() / 3;
@@ -859,28 +926,6 @@ fn write_merged_inner(
         child_node_indices.push(0);
     }
 
-    if !want_glb {
-        // `id_hierarchy` is the authority (it gained flat entries and the
-        // synthetic colour-part children while grouping) — decode it back.
-        let hierarchy = id_hierarchy
-            .iter()
-            .filter_map(|(id, v)| {
-                let a = v.as_array()?;
-                let name = a[0].as_str()?.to_string();
-                let parent = a[1].as_str()?;
-                let parent_id = (parent != "*").then(|| parent.parse::<u32>().ok()).flatten();
-                Some((id.parse::<u32>().ok()?, name, parent_id))
-            })
-            .collect();
-        return Ok((
-            Vec::new(),
-            Some(MergedData {
-                nodes: merged_nodes,
-                hierarchy,
-            }),
-        ));
-    }
-
     extras.insert("id_hierarchy".to_string(), Value::Object(id_hierarchy));
 
     let gltf = json!({
@@ -894,7 +939,7 @@ fn write_merged_inner(
         "materials": materials,
         "buffers": [{ "byteLength": bin.len() }],
     });
-    Ok((assemble_glb(&gltf, &bin), None))
+    Ok(assemble_glb(&gltf, &bin))
 }
 
 /// Emit a textured PBR material with the mesh's texture embedded as a PNG image in the GLB

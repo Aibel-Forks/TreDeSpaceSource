@@ -220,7 +220,9 @@ fn read_color_group(b: &[u8], cgh: &ColorGroupHeader) -> Result<ColorGroup> {
     let local_count = cgh.local_vert_count as usize;
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut local_to_welded: Vec<u32> = vec![0; local_count];
-    let mut weld: std::collections::HashMap<[i64; 3], u32> = Default::default();
+    // only probed, never iterated, so the hasher cannot change the output
+    let mut weld: rustc_hash::FxHashMap<[i64; 3], u32> = Default::default();
+    weld.reserve(local_count);
     for desc in &descs {
         let start = desc.vertex_offset as usize;
         for v in 0..desc.vertex_count as usize {

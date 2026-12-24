@@ -86,26 +86,40 @@ pub fn read_all_at(
 
 // ------------------------------------------------------------- page cache
 
-const PAGE_SIZE: usize = 256 * 1024;
-const PAGE_SLOTS: usize = 16;
+/// 4 KB × 1024 = 4 MB per session (the coordinator and every tessellation
+/// sub-worker hold one). On a real 113 MB file, 256 KB × 16 pages missed ~1.8 M
+/// times and moved ~480 GB through the JS read callback; 4 KB pages miss about
+/// as often (the misses are scattered, not capacity-bound) but move ~100× less.
+const PAGE_SIZE: usize = 4 * 1024;
+const PAGE_SLOTS: usize = 1024;
 
 struct Page {
     index: u64,
-    used: u64,
+    /// CLOCK reference bit: set on every hit, cleared as the hand sweeps past
+    referenced: bool,
     data: Vec<u8>,
 }
 
 struct PageCache {
     pages: Vec<Page>,
-    clock: u64,
+    /// page index -> slot in `pages`
+    slots: std::collections::HashMap<u64, usize>,
+    /// CLOCK hand: the next eviction candidate
+    hand: usize,
 }
 
-/// A small LRU page cache in front of an [`InputHandle`] whose reads are
-/// expensive per call (an OPFS sync handle behind a JS callback): the parser
-/// reads entity parameters by range, millions of small reads that are mostly
-/// local, so a few pages absorb nearly all of them. Reads larger than a page
-/// bypass the cache. Interior mutability is a `Mutex` so the handle stays
-/// `Sync` (uncontended: wasm32 has no threads; native never shares it).
+/// A page cache in front of an [`InputHandle`] whose reads are expensive per
+/// call (an OPFS sync handle behind a JS callback): the parser reads entity
+/// parameters by range, millions of small reads that are mostly local, so the
+/// cached pages absorb nearly all of them. Reads of a page or more bypass the
+/// cache. Interior mutability is a `Mutex` so the handle stays `Sync`
+/// (uncontended: wasm32 has no threads; native never shares it).
+///
+/// Pages are small and many: a face's edges, vertices and points are each a
+/// ~100-byte record, often scattered across the whole file, so what pays is
+/// the number of distinct regions held, not the bytes per region — a miss
+/// that drags in a big page wastes almost all of it. Eviction is CLOCK
+/// (second chance), an O(1) approximation of LRU.
 pub struct CachedInput {
     inner: Box<dyn InputHandle>,
     size: u64,
@@ -120,7 +134,8 @@ impl CachedInput {
             size,
             cache: std::sync::Mutex::new(PageCache {
                 pages: Vec::with_capacity(PAGE_SLOTS),
-                clock: 0,
+                slots: std::collections::HashMap::with_capacity(PAGE_SLOTS),
+                hand: 0,
             }),
         }
     }
@@ -128,7 +143,8 @@ impl CachedInput {
     /// Copy `[offset, offset + buf.len())` out of the page cache, loading
     /// missing pages from the inner handle.
     fn read_cached(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = &mut *guard;
         let mut done = 0usize;
         while done < buf.len() {
             let abs = offset + done as u64;
@@ -136,36 +152,31 @@ impl CachedInput {
                 break;
             }
             let index = abs / PAGE_SIZE as u64;
-            cache.clock += 1;
-            let clock = cache.clock;
-            let slot = match cache.pages.iter().position(|p| p.index == index) {
-                Some(i) => i,
+            let slot = match cache.slots.get(&index) {
+                Some(&i) => i,
                 None => {
                     let start = index * PAGE_SIZE as u64;
                     let len = (self.size - start).min(PAGE_SIZE as u64) as usize;
                     let data = read_all_at(|o, b| self.inner.read_at(o, b), start, len);
-                    if cache.pages.len() < PAGE_SLOTS {
-                        cache.pages.push(Page {
-                            index,
-                            used: clock,
-                            data,
-                        });
+                    let page = Page {
+                        index,
+                        referenced: false,
+                        data,
+                    };
+                    let slot = if cache.pages.len() < PAGE_SLOTS {
+                        cache.pages.push(page);
                         cache.pages.len() - 1
                     } else {
-                        let victim = (0..cache.pages.len())
-                            .min_by_key(|&i| cache.pages[i].used)
-                            .unwrap_or(0);
-                        cache.pages[victim] = Page {
-                            index,
-                            used: clock,
-                            data,
-                        };
+                        let victim = cache.evict();
+                        cache.pages[victim] = page;
                         victim
-                    }
+                    };
+                    cache.slots.insert(index, slot);
+                    slot
                 }
             };
             let page = &mut cache.pages[slot];
-            page.used = clock;
+            page.referenced = true;
             let in_page = (abs - index * PAGE_SIZE as u64) as usize;
             if in_page >= page.data.len() {
                 break;
@@ -175,6 +186,22 @@ impl CachedInput {
             done += n;
         }
         Ok(done)
+    }
+}
+
+impl PageCache {
+    /// Sweep the CLOCK hand to the first page not referenced since the last
+    /// sweep (clearing reference bits on the way), unmap it and return its slot.
+    fn evict(&mut self) -> usize {
+        loop {
+            let i = self.hand;
+            self.hand = (self.hand + 1) % self.pages.len();
+            if std::mem::take(&mut self.pages[i].referenced) {
+                continue;
+            }
+            self.slots.remove(&self.pages[i].index);
+            return i;
+        }
     }
 }
 
@@ -300,7 +327,7 @@ mod tests {
     }
 
     /// Counts the inner reads so a test can prove the cache absorbs them.
-    struct Counting(Vec<u8>, std::sync::Mutex<usize>);
+    struct Counting(Vec<u8>, std::sync::Arc<std::sync::Mutex<usize>>);
     impl InputHandle for Counting {
         fn size(&self) -> u64 {
             self.0.len() as u64
@@ -312,15 +339,18 @@ mod tests {
     }
 
     #[test]
-    fn cached_input_serves_repeated_small_reads_from_one_page() {
+    fn cached_input_serves_repeated_small_reads_from_its_pages() {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
-        let c = CachedInput::new(Box::new(Counting(data.clone(), std::sync::Mutex::new(0))));
+        let reads = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let c = CachedInput::new(Box::new(Counting(data.clone(), reads.clone())));
         let mut buf = [0u8; 16];
         for off in (0..99_000u64).step_by(997) {
             assert_eq!(c.read_at(off, &mut buf).unwrap(), 16);
             assert_eq!(&buf[..], &data[off as usize..off as usize + 16]);
         }
-        // the whole file is one page: exactly one inner read
+        // the whole file fits in the cache: one inner read per page
+        let pages = data.len().div_ceil(PAGE_SIZE);
+        assert_eq!(*reads.lock().unwrap(), pages);
         let mut tail = [0u8; 16];
         assert_eq!(
             c.read_at(99_990, &mut tail).unwrap(),

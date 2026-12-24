@@ -92,21 +92,23 @@ pub struct HeaderBlock {
 
 /// A tessellated primitive stored on its MetaNode.
 ///
-/// `vertices`/`normals`/`indices` are world-space baked geometry (used by the
-/// merged path). `shape` + `world_transform` retain the placement-independent
-/// definition and its placement so the instanced path can triangulate each unique
+/// `vertices`/`indices` are world-space baked geometry (used by the merged and
+/// standard paths). `shape` + `world_transform` retain the placement-independent
+/// definition and its placement so the instanced paths can triangulate each unique
 /// `shape_key` once in local space and reference it from one node per occurrence.
+/// Only the modes that read them keep them: `shape` is `None` and `shape_key` 0 in
+/// merged/standard mode (a facet group's polygons would otherwise stay alive until
+/// the site is written, and keying it hashes every vertex).
 #[derive(Debug, Clone)]
 pub struct NodePrim {
     pub opacity: u8,
     pub geo_type: GeometryType,
     pub vertices: Vec<f32>,
-    pub normals: Vec<f32>,
     pub indices: Vec<u32>,
     pub vertices_n: u32,
     pub triangles_n: u32,
     pub world_transform: Mat3x4f,
-    pub shape: GeometryShape,
+    pub shape: Option<GeometryShape>,
     pub shape_key: u64,
 }
 
@@ -139,6 +141,17 @@ const OBST: u32 = chunk_id(b"OBST");
 const INSU: u32 = chunk_id(b"INSU");
 const COLR: u32 = chunk_id(b"COLR");
 const END_: u32 = chunk_id(b"END:");
+
+/// Input read window. Large enough that a site streams in a handful of host
+/// reads (each one crosses the JS boundary and copies), small enough to stay a
+/// rounding error next to the geometry it parses.
+const READ_BUF_SIZE: usize = 1 << 20;
+
+/// How far back from the end of the file the COLR pre-scan looks (the C++ window).
+const COLR_PRESCAN_WINDOW: u64 = 10 * 1024 * 1024;
+
+/// Bytes one COLR signature check spans (`scan_colr_blocks` reads `i..=i + 31`).
+const COLR_SIGNATURE_LEN: usize = 32;
 
 /// Reconstruct a full 64-bit absolute offset from RVM's 32-bit `next_abs` field. The
 /// format stores it as a bare u32, so on a file > 4 GB it only holds the low 32 bits of
@@ -180,10 +193,14 @@ pub struct RvmParser {
     input: Option<Box<dyn InputHandle>>,
     pos: u64, // current byte position in file
     file_len: u64,
-    buf: [u8; 1024], // 1 KB read buffer (matches C++ p_buffer_size)
-    buf_start: u64,  // file offset of buf[0]
-    buf_len: usize,  // valid bytes in buf
+    buf: Vec<u8>,   // READ_BUF_SIZE read window, allocated by `run`
+    buf_start: u64, // file offset of buf[0]
+    buf_len: usize, // valid bytes in buf
+    // MD5 over exactly the bytes the parser consumes, in order. Fed lazily:
+    // `[md5_from, pos)` is consumed but not yet hashed and always lies inside the
+    // buffered window; it is flushed before any seek, refill or snapshot.
     md5: Md5Context,
+    md5_from: u64,
 
     // hierarchy state
     node_count_id: u32,
@@ -234,10 +251,11 @@ impl RvmParser {
             input: None,
             pos: 0,
             file_len: 0,
-            buf: [0u8; 1024],
+            buf: Vec::new(),
             buf_start: 0,
             buf_len: 0,
             md5: Md5Context::new(),
+            md5_from: 0,
             node_count_id: 0,
             level: 0,
             current_root_name: String::new(),
@@ -291,9 +309,11 @@ impl RvmParser {
         self.file_len = input.size();
         self.input = Some(input);
         self.pos = 0;
+        self.buf = vec![0u8; READ_BUF_SIZE.min(self.file_len as usize).max(1)];
         self.buf_start = 0;
         self.buf_len = 0;
         self.md5 = Md5Context::new();
+        self.md5_from = 0;
 
         self.parse_rvm(sink, progress)?;
 
@@ -332,25 +352,36 @@ impl RvmParser {
     /// into the colour store (a port of the C++ "quickfix"). RVM can redefine the
     /// colour table near the end of the file, after the geometry that references it,
     /// so a single forward pass would miss them. Scans the last 10 MB (or the whole
-    /// file if smaller), matching the C++ window.
+    /// file if smaller), matching the C++ window — in READ_BUF_SIZE pieces that
+    /// overlap by one signature, so the whole window is never held at once.
     fn prescan_colors(&mut self, input: &dyn InputHandle) -> anyhow::Result<()> {
         let total = input.size();
-        let window = total.min(10 * 1024 * 1024);
+        let window = total.min(COLR_PRESCAN_WINDOW);
         let base = total - window;
-        let window = window as usize;
-        let mut buf = vec![0u8; window];
-        // read_at may be short — loop until the window is filled or the source ends.
-        let mut got = 0usize;
-        while got < window {
-            let n = input.read_at(base + got as u64, &mut buf[got..])?;
-            if n == 0 {
+        let mut blocks = Vec::new();
+        let mut buf = vec![0u8; READ_BUF_SIZE.min(window as usize) + COLR_SIGNATURE_LEN];
+        let mut chunk_start = base;
+        while chunk_start < total {
+            // read_at may be short — loop until the piece is filled or the source ends.
+            let want = buf.len().min((total - chunk_start) as usize);
+            let mut got = 0usize;
+            while got < want {
+                let n = input.read_at(chunk_start + got as u64, &mut buf[got..want])?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            blocks.extend(scan_colr_blocks(&buf[..got]));
+            // The last signature start this piece could fully check; the next piece
+            // resumes right after it (pieces overlap by COLR_SIGNATURE_LEN bytes).
+            let scanned = got.saturating_sub(COLR_SIGNATURE_LEN - 1);
+            if got < want || scanned == 0 || chunk_start + (got as u64) >= total {
                 break;
             }
-            got += n;
+            chunk_start += scanned as u64;
         }
-        let buf = &buf[..got];
 
-        let blocks = scan_colr_blocks(buf);
         for &(index, rgb) in &blocks {
             self.color_store.insert(index, rgb);
         }
@@ -360,6 +391,25 @@ impl RvmParser {
 
     // ── Byte-level readers ────────────────────────────────────────────────
 
+    /// Hash the consumed-but-unhashed bytes `[md5_from, pos)`. Must run before the
+    /// window moves or `pos` jumps, so the digest covers exactly the bytes read, in
+    /// read order — the same stream the per-byte reader used to feed it.
+    fn flush_md5(&mut self) {
+        if self.pos > self.md5_from {
+            let from = (self.md5_from - self.buf_start) as usize;
+            let to = (self.pos - self.buf_start) as usize;
+            self.md5.consume(&self.buf[from..to]);
+        }
+        self.md5_from = self.pos;
+    }
+
+    /// Jump to an absolute offset (chunk `next_abs`). Bytes skipped are not hashed.
+    fn seek(&mut self, to: u64) {
+        self.flush_md5();
+        self.pos = to;
+        self.md5_from = to;
+    }
+
     // Ensure buf covers self.pos, refilling from the input if needed. read_at takes an
     // absolute offset, so PRIM/CNTE position jumps need no seek bookkeeping.
     fn fill_buf(&mut self) {
@@ -368,6 +418,7 @@ impl RvmParser {
         // wrapped offset on a >4 GB file) can move pos below buf_start, and without
         // this `pos - buf_start` would underflow into a huge out-of-bounds index.
         if self.pos < self.buf_start || self.pos >= self.buf_start + self.buf_len as u64 {
+            self.flush_md5();
             let input = self.input.as_ref().expect("input not open");
             self.buf_start = self.pos;
             self.buf_len = input.read_at(self.pos, &mut self.buf).expect("read failed");
@@ -376,22 +427,52 @@ impl RvmParser {
 
     fn read_u8(&mut self) -> u8 {
         self.fill_buf();
-        let b = self.buf[(self.pos - self.buf_start) as usize];
+        let at = (self.pos - self.buf_start) as usize;
+        if at < self.buf_len {
+            self.pos += 1;
+            return self.buf[at];
+        }
+
+        // Past the end of the source (a truncated/corrupt file): yield a stale byte
+        // like the old fixed buffer did, hashing it directly since it is not in the
+        // window.
+        let b = self.buf.first().copied().unwrap_or(0);
         self.pos += 1;
-        self.md5.consume(&[b]);
+        self.md5.consume([b]);
+        self.md5_from = self.pos;
         b
     }
 
+    /// The next `N` bytes. Slices straight out of the window when they fit; the
+    /// byte-at-a-time path only runs where a read straddles a refill (or EOF).
+    fn read_array<const N: usize>(&mut self) -> [u8; N] {
+        if self.pos >= self.buf_start {
+            let at = (self.pos - self.buf_start) as usize;
+            if at + N <= self.buf_len {
+                self.pos += N as u64;
+                let mut out = [0u8; N];
+                out.copy_from_slice(&self.buf[at..at + N]);
+                return out;
+            }
+        }
+        std::array::from_fn(|_| self.read_u8())
+    }
+
     fn read_u32_be(&mut self) -> u32 {
-        let b3 = self.read_u8() as u32;
-        let b2 = self.read_u8() as u32;
-        let b1 = self.read_u8() as u32;
-        let b0 = self.read_u8() as u32;
-        (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+        u32::from_be_bytes(self.read_array())
     }
 
     fn read_f32_be(&mut self) -> f32 {
         f32::from_bits(self.read_u32_be())
+    }
+
+    /// `N` consecutive big-endian f32s.
+    fn read_f32s_be<const N: usize>(&mut self) -> [f32; N] {
+        let mut out = [0f32; N];
+        for v in out.iter_mut() {
+            *v = self.read_f32_be();
+        }
+        out
     }
 
     fn read_string(&mut self) -> String {
@@ -423,19 +504,11 @@ impl RvmParser {
     fn read_chunk_header(&mut self) -> (u32, u64) {
         let header_start = self.pos;
         // 4 words encoding the chunk name; we only care about byte[3] of each word
-        let mut name_bytes = [0u8; 4];
-        for i in 0..4 {
-            self.read_u8();
-            self.read_u8();
-            self.read_u8();
-            name_bytes[i] = self.read_u8();
-        }
-        let cid = ((name_bytes[0] as u32) << 24)
-            | ((name_bytes[1] as u32) << 16)
-            | ((name_bytes[2] as u32) << 8)
-            | (name_bytes[3] as u32);
-        let raw = self.read_u32_be(); // low 32 bits of the next-sibling byte offset
-        let _unk = self.read_u32_be(); // version/unknown word (always 1 in practice)
+        let h: [u8; 24] = self.read_array();
+        let cid = u32::from_be_bytes([h[3], h[7], h[11], h[15]]);
+        // low 32 bits of the next-sibling byte offset; h[20..24] is a version/unknown
+        // word (always 1 in practice)
+        let raw = u32::from_be_bytes([h[16], h[17], h[18], h[19]]);
         (cid, reconstruct_abs(header_start, raw))
     }
 
@@ -469,12 +542,7 @@ impl RvmParser {
     }
 
     fn skip_colr(&mut self) {
-        let _ver = self.read_u32_be();
-        let _index = self.read_u32_be();
-        self.read_u8();
-        self.read_u8();
-        self.read_u8();
-        self.read_u8();
+        let _body: [u8; 12] = self.read_array(); // version, index, rgb + pad
     }
 
     /// Reads CNTB body (after header). Returns (name, resolved_color_hex, opacity, body_end_pos).
@@ -488,11 +556,7 @@ impl RvmParser {
         let raw_material = self.read_u32_be();
         let material = self.color_store.get(raw_material);
         let opacity = if version > 2 {
-            let op = self.read_u8();
-            self.read_u8();
-            self.read_u8();
-            self.read_u8();
-            op
+            self.read_array::<4>()[0]
         } else {
             100
         };
@@ -509,10 +573,7 @@ impl RvmParser {
         // OBST/INSU have an extra 4-byte opacity field before the matrix
         match chunk_type {
             OBST | INSU => {
-                prim_opacity = self.read_u8();
-                self.read_u8();
-                self.read_u8();
-                self.read_u8();
+                prim_opacity = self.read_array::<4>()[0];
                 geo_type = if chunk_type == INSU {
                     GeometryType::Insulation
                 } else {
@@ -522,12 +583,11 @@ impl RvmParser {
             _ => {}
         }
 
-        let mut m_3x4 = Mat3x4f::default();
-        for i in 0..12 {
-            m_3x4.data[i] = self.read_f32_be();
-        }
+        let m_3x4 = Mat3x4f {
+            data: self.read_f32s_be(),
+        };
 
-        let bbox_raw: [f32; 6] = std::array::from_fn(|_| self.read_f32_be());
+        let bbox_raw: [f32; 6] = self.read_f32s_be();
         let bbox_local = BBox3f {
             min: Vec3f::new(bbox_raw[0], bbox_raw[1], bbox_raw[2]),
             max: Vec3f::new(bbox_raw[3], bbox_raw[4], bbox_raw[5]),
@@ -546,7 +606,7 @@ impl RvmParser {
                 );
                 eprintln!("WARNING: {}", msg);
                 self.errors.push(msg);
-                self.pos = next_abs;
+                self.seek(next_abs);
                 return;
             }
         };
@@ -555,7 +615,7 @@ impl RvmParser {
         // numerous and add visual noise. Skipping here (before reading the body)
         // excludes them from every path: streaming, merged, instanced, and JSON.
         if geo_kind == GeometryKind::Line && !self.include_line {
-            self.pos = next_abs;
+            self.seek(next_abs);
             return;
         }
 
@@ -578,15 +638,14 @@ impl RvmParser {
                 opacity: prim_opacity,
                 geo_type,
                 vertices: Vec::new(),
-                normals: Vec::new(),
                 indices: Vec::new(),
                 vertices_n: 0,
                 triangles_n: 0,
                 world_transform: m_3x4,
                 shape_key: 0,
-                shape: geo.shape.clone(),
+                shape: Some(geo.shape),
             });
-            self.pos = next_abs;
+            self.seek(next_abs);
             return;
         }
 
@@ -594,17 +653,22 @@ impl RvmParser {
         // Pass empty slices – connection-based cap removal is skipped (no connection data in stream)
         if let Some(tri) = tessellator.geometry(&geo, &[], &[]) {
             if tri.vertices_n > 0 && !self.dry_run {
+                let keeps_shape =
+                    matches!(self.mode, OutputMode::Instanced | OutputMode::GpuInstanced);
                 let prim = NodePrim {
                     opacity: prim_opacity,
                     geo_type,
                     vertices: tri.vertices,
-                    normals: tri.normals,
                     indices: tri.indices,
                     vertices_n: tri.vertices_n,
                     triangles_n: tri.triangles_n,
                     world_transform: m_3x4,
-                    shape_key: shape_key(&geo.shape, self.tolerance),
-                    shape: geo.shape.clone(),
+                    shape_key: if keeps_shape {
+                        shape_key(&geo.shape, self.tolerance)
+                    } else {
+                        0
+                    },
+                    shape: keeps_shape.then_some(geo.shape),
                 };
                 self.current_node.primitives.push(prim);
                 // Colour (with opacity-derived alpha) is computed at store time, after
@@ -613,7 +677,7 @@ impl RvmParser {
         }
 
         // Jump to start of next sibling (past any shape data we didn't read)
-        self.pos = next_abs;
+        self.seek(next_abs);
     }
 
     fn parse_shape(&mut self, kind: u32, next_abs: u64) -> Option<GeometryShape> {
@@ -678,13 +742,9 @@ impl RvmParser {
                         let verts_n = self.read_u32_be() as usize;
                         let mut vertices = Vec::with_capacity(verts_n * 3);
                         for _ in 0..verts_n {
-                            vertices.push(self.read_f32_be()); // x
-                            vertices.push(self.read_f32_be()); // y
-                            vertices.push(self.read_f32_be()); // z
-                            // normals – read and discard
-                            self.read_f32_be();
-                            self.read_f32_be();
-                            self.read_f32_be();
+                            // xyz, then the normal (read and discarded)
+                            let [x, y, z, _, _, _] = self.read_f32s_be::<6>();
+                            vertices.extend_from_slice(&[x, y, z]);
                         }
                         contours.push(Contour { vertices });
                     }
@@ -695,7 +755,7 @@ impl RvmParser {
             // Defensive: parse_prim already validated the kind via kind_from_u32, so an
             // unknown tag never reaches here. Skip safely if the invariant ever breaks.
             _ => {
-                self.pos = next_abs;
+                self.seek(next_abs);
                 return None;
             }
         };
@@ -722,15 +782,15 @@ impl RvmParser {
                 HEAD => {
                     self.header = self.parse_head();
                     // jump to next sibling (skips any unread HEAD data)
-                    self.pos = next_abs;
+                    self.seek(next_abs);
                 }
                 MODL => {
                     self.skip_modl();
-                    self.pos = next_abs;
+                    self.seek(next_abs);
                 }
                 COLR => {
                     self.skip_colr();
-                    self.pos = next_abs;
+                    self.seek(next_abs);
                 }
                 CNTB => {
                     let (name, material, opacity) = self.read_cntb_body();
@@ -740,7 +800,7 @@ impl RvmParser {
                     // (a no-op); for the occasional CNTB version 4 the body carries extra
                     // bytes after the fields we read, and this skips them — the clean
                     // equivalent of the C++ "quickfix for cntb version 4 offset".
-                    self.pos = next_abs;
+                    self.seek(next_abs);
 
                     // Store previously accumulated node
                     self.store_current_node();
@@ -793,11 +853,11 @@ impl RvmParser {
                     self.parent_stack.pop();
                     self.name_stack.pop();
                     self.level = self.level.saturating_sub(1);
-                    self.pos = next_abs;
+                    self.seek(next_abs);
                 }
                 PRIM | OBST | INSU => {
                     self.parse_prim(cid, next_abs);
-                    // parse_prim sets self.pos = next_abs already
+                    // parse_prim seeks to next_abs already
                 }
                 END_ => {
                     break;
@@ -805,7 +865,7 @@ impl RvmParser {
                 _ => {
                     // Unknown chunk — skip to next sibling
                     if next_abs > self.pos {
-                        self.pos = next_abs;
+                        self.seek(next_abs);
                     } else {
                         break; // corrupt / end of file
                     }
@@ -938,7 +998,11 @@ impl RvmParser {
         let mut colors: Vec<u32> = self.site_colors.iter().copied().collect();
         colors.sort();
 
+        self.flush_md5();
         let md5_hash = format!("{:x}", self.md5.clone().compute());
+
+        // The merged+cook path frees the nodes early; it records their count here.
+        let mut freed_node_count: Option<u32> = None;
 
         let cleanup = Cleanup {
             cleanup_positions: self.remove_dups,
@@ -981,6 +1045,10 @@ impl RvmParser {
                     self.meshopt_target_error,
                 );
                 let bbox = merged.bbox.clone();
+                // Everything the cook needs is in `merged` now (the build drained the
+                // primitives and moved the names out); free the rest before it runs.
+                freed_node_count = Some(self.nodes.len() as u32);
+                self.nodes = HashMap::new();
                 if merged.nodes.is_empty() {
                     (Vec::new(), bbox)
                 } else {
@@ -1041,7 +1109,7 @@ impl RvmParser {
             }
 
             let output_index = self.filemeta.len() as u32;
-            let nodes = self.nodes.len() as u32;
+            let nodes = freed_node_count.unwrap_or(self.nodes.len() as u32);
             self.filemeta.push(FileMeta {
                 root_name: self.current_root_name.clone(),
                 file_name: filename.clone(),
@@ -1217,14 +1285,13 @@ mod tests {
             opacity: op,
             geo_type: gt,
             vertices: vec![0.0; 3],
-            normals: vec![],
             indices: vec![0],
             vertices_n: 1,
             triangles_n: 0,
             world_transform: Mat3x4f::identity(),
-            shape: GeometryShape::Box {
+            shape: Some(GeometryShape::Box {
                 lengths: [1.0, 1.0, 1.0],
-            },
+            }),
             shape_key: 0,
         };
         p.node_count_id = 7;
@@ -1274,6 +1341,85 @@ mod tests {
         assert_eq!(scan_colr_blocks(&buf), vec![(42, 0x112233)]);
         // No false positive without the signature.
         assert!(scan_colr_blocks(&[0u8; 64]).is_empty());
+    }
+
+    /// Plant a COLR signature for `index` at `at`.
+    fn plant_colr(buf: &mut [u8], at: usize, index: u8) {
+        buf[at] = b'C';
+        buf[at + 4] = b'O';
+        buf[at + 8] = b'L';
+        buf[at + 12] = b'R';
+        buf[at + 20] = 1;
+        buf[at + 28] = index;
+        buf[at + 31] = index;
+    }
+
+    #[test]
+    fn colr_prescan_in_pieces_matches_one_pass() {
+        // Signatures straddling every piece boundary, plus one cut by the window start.
+        let total = 12 * 1024 * 1024;
+        let mut file = vec![0u8; total];
+        let window_start = total - COLR_PRESCAN_WINDOW as usize;
+        plant_colr(&mut file, window_start - 3, 1);
+        plant_colr(&mut file, window_start, 2);
+        // Non-overlapping (stride > signature length) runs around each piece edge.
+        let mut index = 3u8;
+        let mut edge = window_start + READ_BUF_SIZE;
+        while edge + 200 < total {
+            for at in (edge - 100..edge + 100).step_by(COLR_SIGNATURE_LEN + 1) {
+                plant_colr(&mut file, at, index);
+                index += 1;
+            }
+            edge += READ_BUF_SIZE;
+        }
+        plant_colr(&mut file, total - COLR_SIGNATURE_LEN, 99);
+
+        let expected = scan_colr_blocks(&file[window_start..]);
+        let mut p = RvmParser::new(&ConvertOptions::default());
+        p.prescan_colors(&file).unwrap();
+        assert!(expected.len() > 20);
+        assert_eq!(p.color_overrides, expected);
+    }
+
+    /// An input that never returns more than `max` bytes per read.
+    struct ShortReads {
+        data: Vec<u8>,
+        max: usize,
+    }
+
+    impl InputHandle for ShortReads {
+        fn size(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.max);
+            self.data.read_at(offset, &mut buf[..n])
+        }
+    }
+
+    #[test]
+    fn input_md5_does_not_depend_on_read_sizes() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../convertSamples/rvm/HA-TELE.RVM");
+        let Ok(data) = std::fs::read(path) else {
+            eprintln!("Huldra sample missing — skipping");
+            return;
+        };
+        let run = |input: Box<dyn InputHandle>| {
+            let mut sink = crate::io::MemSink::new();
+            let opts = ConvertOptions {
+                level: 1,
+                ..ConvertOptions::default()
+            };
+            let report = crate::convert(input, &mut sink, &opts, &mut |_p| {}).unwrap();
+            let md5s: Vec<String> = report.filemeta.iter().map(|f| f.md5.clone()).collect();
+            (md5s, sink.into_files())
+        };
+        let (whole_md5, whole_files) = run(Box::new(data.clone()));
+        // 7-byte reads split every multi-byte field across refills.
+        let (short_md5, short_files) = run(Box::new(ShortReads { data, max: 7 }));
+        assert!(whole_md5.len() > 1);
+        assert_eq!(whole_md5, short_md5);
+        assert!(whole_files == short_files);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
-  "sources": "cd1c278a9aed164deffdf7f1a10a5c703ecf7cc82ab4455c4f127cb9ca34137f",
-  "wasm": "1463fdec5d3e0608fbd49135283aa303893277b2eb352760f7736a1252eaa483",
+  "sources": "b925b98023374e8c840e869c8b9e56a131fd8b32838065653a015a81d684b341",
+  "wasm": "cfbc611298be8362f64d19d5a56b3bf7354f7dbccd6a30347080180612806dd5",
   "crates": [
     "meshopt",
     "scan-cook",

@@ -347,15 +347,20 @@ fn diffuse_rgb_heuristic(b: &[u8], start: usize, end: usize) -> Option<[f32; 3]>
 /// followed by its `child_count` subtrees). See `docs/what_we_know_v1.md`.
 pub fn parse_nodes(chunk: &[u8]) -> Vec<Node> {
     let recs = read_node_records(chunk);
-    let mut out = Vec::with_capacity(recs.raw.len());
+    let mut out = Vec::with_capacity(recs.len());
     recs.build(|n| out.push(n));
     out
 }
 
-/// One node record as [`read_node_records`] reads it from the stream.
+/// One node record as [`read_node_records`] reads it from the stream. Its
+/// name lives in [`NodeRecords::names`] (one string for all records, not an
+/// allocation per node: a large plant model has millions of them).
 struct Raw {
     id: u32,
-    name: Option<String>,
+    /// Start of the name in [`NodeRecords::names`], and its length —
+    /// [`NO_NAME`] for an unnamed node.
+    name_at: u32,
+    name_len: u32,
     class_id: u32,
     mat_id: Option<u32>,
     cc: u32,
@@ -364,14 +369,51 @@ struct Raw {
     slots: u32,
 }
 
+/// Records per [`RawList`] block.
+const RAW_BLOCK: usize = 1 << 16;
+
+/// The records of a hierarchy, in fixed-size blocks rather than one vector:
+/// a vector of millions of records grows by doubling — up to twice its size,
+/// plus the old buffer while it moves — next to the inflated chunk it is read
+/// from. Blocks never over-allocate by more than one, and are freed one by
+/// one as [`NodeRecords::build`] consumes them.
+#[derive(Default)]
+struct RawList {
+    blocks: Vec<Vec<Raw>>,
+    len: usize,
+}
+
+impl RawList {
+    fn push(&mut self, r: Raw) {
+        match self.blocks.last_mut() {
+            Some(b) if b.len() < RAW_BLOCK => b.push(r),
+            _ => {
+                let mut b = Vec::with_capacity(RAW_BLOCK);
+                b.push(r);
+                self.blocks.push(b);
+            }
+        }
+        self.len += 1;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Raw> {
+        self.blocks.iter().flatten()
+    }
+}
+
 /// The node records of a hierarchy chunk, read and owned: the chunk itself
 /// is no longer needed to build the nodes ([`NodeRecords::build`]).
 pub(crate) struct NodeRecords {
-    raw: Vec<Raw>,
+    raw: RawList,
+    /// Every record's name, back to back (see [`Raw::name_at`]).
+    names: String,
     class_display: std::collections::HashMap<u32, std::sync::Arc<str>>,
     /// Inline-defined material colours, for nodes that only reference the id.
     mat_color: std::collections::HashMap<u32, ([f32; 3], f32)>,
 }
+
+/// [`Raw::name_len`] of a node without a name.
+const NO_NAME: u32 = u32::MAX;
 
 /// The parse behind [`parse_nodes`], up to the node records.
 pub(crate) fn read_node_records(chunk: &[u8]) -> NodeRecords {
@@ -435,7 +477,8 @@ pub(crate) fn read_node_records(chunk: &[u8]) -> NodeRecords {
     };
     let at_node_start = |o: usize| at_name(o) || at_file(o) || at_class_ref(o) || at_class_def(o);
 
-    let mut raw: Vec<Raw> = Vec::new();
+    let mut raw = RawList::default();
+    let mut names = String::new();
     let mut o = stream_start;
     // DFS bookkeeping during the parse: the open containers' remaining child
     // counts, flagged when the container is a File node. A File node's
@@ -614,9 +657,18 @@ pub(crate) fn read_node_records(chunk: &[u8]) -> NodeRecords {
             open.pop();
             after_file |= is_file;
         }
+        let (name_at, name_len) = match name {
+            Some(s) => {
+                let at = names.len() as u32;
+                names.push_str(&s);
+                (at, s.len() as u32)
+            }
+            None => (names.len() as u32, NO_NAME),
+        };
         raw.push(Raw {
             id,
-            name,
+            name_at,
+            name_len,
             class_id,
             mat_id,
             cc,
@@ -628,7 +680,7 @@ pub(crate) fn read_node_records(chunk: &[u8]) -> NodeRecords {
 
     // Propagate inline-defined material colours to nodes that only reference the id.
     let mut mat_color: HashMap<u32, ([f32; 3], f32)> = HashMap::new();
-    for r in &raw {
+    for r in raw.iter() {
         if let (Some(c), Some(m)) = (r.color, r.mat_id) {
             mat_color
                 .entry(m)
@@ -637,6 +689,7 @@ pub(crate) fn read_node_records(chunk: &[u8]) -> NodeRecords {
     }
     NodeRecords {
         raw,
+        names,
         class_display,
         mat_color,
     }
@@ -644,7 +697,7 @@ pub(crate) fn read_node_records(chunk: &[u8]) -> NodeRecords {
 
 impl NodeRecords {
     pub(crate) fn len(&self) -> usize {
-        self.raw.len()
+        self.raw.len
     }
 
     /// Builds the tree (depth-first pre-order) and hands each node to `f` in
@@ -653,39 +706,39 @@ impl NodeRecords {
     pub(crate) fn build(self, mut f: impl FnMut(Node)) {
         let NodeRecords {
             raw,
+            names,
             class_display,
             mat_color,
         } = self;
         // Colour inheritance: a node with no own material shows its nearest ancestor's
         // colour (how Navisworks renders it). Nodes come in DFS pre-order, so a parent's
-        // effective colour is resolved before its children.
-        let mut eff: std::collections::HashMap<u32, ([f32; 3], f32)> =
-            std::collections::HashMap::new();
-        let mut stack: Vec<(u32, u32)> = Vec::new();
-        for r in raw {
-            while matches!(stack.last(), Some(&(_, 0))) {
+        // effective colour is resolved before its children — and a parent is the top of
+        // the stack of open containers, which carries it: (id, children left, colour).
+        let mut stack: Vec<(u32, u32, Option<([f32; 3], f32)>)> = Vec::new();
+        for r in raw.blocks.into_iter().flatten() {
+            while matches!(stack.last(), Some(&(_, 0, _))) {
                 stack.pop();
             }
-            let parent_id = stack.last().map(|&(id, _)| id);
+            let parent = stack.last().map(|&(id, _, e)| (id, e));
+            let parent_id = parent.map(|(id, _)| id);
             let depth = stack.len() as u32;
             if let Some(top) = stack.last_mut() {
                 top.1 -= 1;
             }
             let class = class_display.get(&r.class_id).cloned();
-            let display = r
-                .name
-                .or_else(|| class.as_deref().map(str::to_string))
-                .unwrap_or_else(|| "Object".into());
+            let display = if r.name_len == NO_NAME {
+                class.as_deref().map_or_else(|| "Object".into(), str::to_string)
+            } else {
+                let at = r.name_at as usize;
+                names[at..at + r.name_len as usize].to_string()
+            };
             let own = match r.color {
                 Some(c) => Some((c, 1.0 - r.transp.unwrap_or(0.0))),
                 None => r.mat_id.and_then(|m| mat_color.get(&m).copied()),
             };
+            let e = own.or_else(|| parent.and_then(|(_, e)| e));
             if r.cc > 0 {
-                stack.push((r.id, r.cc));
-            }
-            let e = own.or_else(|| parent_id.and_then(|p| eff.get(&p).copied()));
-            if let Some(e) = e {
-                eff.insert(r.id, e);
+                stack.push((r.id, r.cc, e));
             }
             f(Node {
                 id: r.id,

@@ -280,7 +280,8 @@ pub fn tessellate_product(
                 max_angle: cx.tp.max_angle,
             };
             let rep_cx = cx.with_params(&rep_tp);
-            let mut sub = MeshSet::default();
+            // `prepare` drops normals first thing: don't evaluate them
+            let mut sub = MeshSet::new(opts.drop_normals);
             if let Some(p) = cx.sf.params(sr) {
                 if let Some(items) = p.get(1).and_then(|v| v.as_list()) {
                     for it in items {

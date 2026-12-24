@@ -225,29 +225,42 @@ pub fn inspect_ifc(ifc_bytes: &[u8]) -> Result<String, JsError> {
 /// cooker, so no GLB is built, serialised or parsed. Names come back as
 /// `<stem>.tdp`, each optionally followed by `<stem>.coarse.tdp` when `coarsen`
 /// is set, plus the usual trailing `status_file.json`.
+///
+/// `on_progress` gets `0` before any work (the source is already in wasm memory by
+/// then, so a caller can free its own copy), the geometry fraction up to `0.9`,
+/// `0.95` as each output is cooked and `1` at the end. The source bytes are owned
+/// here and freed once the treeview hierarchy is built, before cooking.
 #[wasm_bindgen]
 pub fn convert_ifc_tdp(
-    ifc_bytes: &[u8],
+    ifc_bytes: Vec<u8>,
     opts: &Options,
     on_progress: Option<js_sys::Function>,
     compute_normals: bool,
     coarsen: bool,
 ) -> Result<ConvertedFiles, JsError> {
     let convert_opts = ConvertOptions::from(opts);
+    let report = |frac: f32| {
+        if let Some(cb) = &on_progress {
+            let _ = cb.call1(&JsValue::NULL, &JsValue::from_f64(frac as f64));
+        }
+    };
     // (stem, coarse bytes) collected as each output is cooked, so the coarse
     // file can be emitted next to its full sibling below.
     let coarse_by_stem: std::cell::RefCell<Vec<(String, Vec<u8>)>> =
         std::cell::RefCell::new(Vec::new());
-    let out = ifc_core::convert_cooked(ifc_bytes, &convert_opts, &|merged, stem| {
-        if let Some(cb) = &on_progress {
-            let _ = cb.call1(&JsValue::NULL, &JsValue::from_f64(0.95));
-        }
-        let (full, coarse) = cook_merged(to_cooker_model(merged), compute_normals, coarsen)?;
-        if let Some(c) = coarse {
-            coarse_by_stem.borrow_mut().push((stem.to_string(), c));
-        }
-        Ok(full)
-    })
+    let out = ifc_core::convert_cooked_owned(
+        ifc_bytes,
+        &convert_opts,
+        &mut |frac| report(frac),
+        &|merged, stem| {
+            report(0.95);
+            let (full, coarse) = cook_merged(to_cooker_model(merged), compute_normals, coarsen)?;
+            if let Some(c) = coarse {
+                coarse_by_stem.borrow_mut().push((stem.to_string(), c));
+            }
+            Ok(full)
+        },
+    )
     .map_err(|e| JsError::new(&e))?;
 
     let (mesh_count, triangle_count, schema) = (
@@ -255,7 +268,7 @@ pub fn convert_ifc_tdp(
         out.report.triangle_count,
         out.report.schema.clone(),
     );
-    let coarse = coarse_by_stem.into_inner();
+    let mut coarse = coarse_by_stem.into_inner();
     let mut names = Vec::with_capacity(out.files.len() + coarse.len());
     let mut blobs = Vec::with_capacity(out.files.len() + coarse.len());
     for f in out.files {
@@ -265,7 +278,7 @@ pub fn convert_ifc_tdp(
         if let Some(stem) = stem {
             if let Some(i) = coarse.iter().position(|(s, _)| *s == stem) {
                 names.push(format!("{stem}.coarse.tdp"));
-                blobs.push(coarse[i].1.clone());
+                blobs.push(std::mem::take(&mut coarse[i].1));
             }
         }
     }
@@ -283,20 +296,17 @@ pub fn convert_ifc_tdp(
 /// Bridge the converter's in-memory merged export to the cooker's input, so a
 /// model can be cooked to `.tdp` without ever serialising a GLB.
 ///
-/// The only transform is the axis flip: the merged build works in glTF space
-/// (Y-up), the cooker wants Z-up, and this applies the same `[x, -z, y]` the
-/// cooker applies when reading a GLB — so both paths cook identical bytes.
+/// Every buffer moves across as is: the merged build already hands over Z-up
+/// positions (see [`ifc_core::glb::MergedNodeData`]) — what the cooker's
+/// `[x, -z, y]` turns a GLB's Y-up `[x, z, -y]` back into, bit for bit — so
+/// both paths cook identical bytes.
 pub fn to_cooker_model(merged: ifc_core::glb::MergedData) -> cooker_core::MergedModel {
     let nodes = merged
         .nodes
         .into_iter()
         .map(|n| cooker_core::MergedNode {
             base_color: n.base_color,
-            positions: n
-                .positions
-                .chunks_exact(3)
-                .map(|p| [p[0], -p[2], p[1]])
-                .collect(),
+            positions: n.positions,
             indices: n.indices,
             draw_ranges: n
                 .draw_ranges

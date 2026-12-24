@@ -145,8 +145,14 @@ fn plane_angle_unit_scale(sf: &StepFile, unit: u32) -> Option<f64> {
 /// `semi_angle` — are in this unit, and some exporters declare degrees via a
 /// `CONVERSION_BASED_UNIT`. Reads the unit the global context actually
 /// **assigns** (not the radian base that the degree conversion references), so a
-/// degree file isn't mistaken for radians.
+/// degree file isn't mistaken for radians. Computed once per file (the scan
+/// reads every complex entity) and cached on the [`StepFile`].
 pub fn file_plane_angle_scale(sf: &StepFile) -> f64 {
+    *sf.plane_angle_scale
+        .get_or_init(|| scan_plane_angle_scale(sf))
+}
+
+fn scan_plane_angle_scale(sf: &StepFile) -> f64 {
     let cty = match sf.type_id(TYPE_COMPLEX) {
         Some(t) => t,
         None => return 1.0,

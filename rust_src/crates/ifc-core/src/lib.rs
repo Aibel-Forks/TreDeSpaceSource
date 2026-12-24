@@ -15,8 +15,8 @@ pub mod split;
 pub mod status;
 
 pub use convert::{
-    ConvertOptions, ConvertOutput, ConvertReport, Openings, OutputFile, OutputMode, Quality,
-    Spaces, convert, convert_cooked, convert_with_progress, CookHook,
+    ConvertOptions, ConvertOutput, ConvertReport, CookHook, Openings, OutputFile, OutputMode,
+    Quality, Spaces, convert, convert_cooked, convert_cooked_owned, convert_with_progress,
 };
 pub use mesh::Mesh;
 pub use split::SplitTier;

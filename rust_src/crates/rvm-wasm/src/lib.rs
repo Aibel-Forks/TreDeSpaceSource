@@ -7,7 +7,8 @@
 //!    OPFS sync access handles in a Worker (`size`/`read` for input; `open`/`write`/
 //!    `close` per output file; `progress` per GLB). No whole-file buffering.
 //!
-//! meshopt is compiled out here (core built `--no-default-features`).
+//! meshopt is compiled in only with this crate's `optimize` feature, which the
+//! shipped rvm2glb unit enables (scripts/wasm-units.mjs).
 
 use rvm_core::{
     convert, convert_cooked, ConvertOptions, InputHandle, OutputHandle, OutputSink, Progress,
@@ -29,11 +30,7 @@ pub fn to_cooker_model(merged: rvm_core::MergedData) -> cooker_core::MergedModel
         .into_iter()
         .map(|n| cooker_core::MergedNode {
             base_color: color_to_rgba(n.color_with_alpha),
-            positions: n
-                .positions
-                .chunks_exact(3)
-                .map(|p| [p[0], -p[2], p[1]])
-                .collect(),
+            positions: flip_y_up_to_z_up(n.positions),
             indices: n.indices,
             draw_ranges: n
                 .draw_ranges
@@ -57,6 +54,14 @@ pub fn to_cooker_model(merged: rvm_core::MergedData) -> cooker_core::MergedModel
         })
         .collect();
     cooker_core::MergedModel { nodes, hierarchy }
+}
+
+/// glTF Y-up → the cooker's Z-up, in place (the buffer is reused, not copied).
+fn flip_y_up_to_z_up(mut positions: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+    for p in &mut positions {
+        *p = [p[0], -p[2], p[1]];
+    }
+    positions
 }
 
 /// `0xAARRGGBB` → the exact `baseColorFactor` the merged GLB would have written

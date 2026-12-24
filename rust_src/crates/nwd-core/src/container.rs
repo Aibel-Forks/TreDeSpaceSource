@@ -92,35 +92,90 @@ impl<'a> Src<'a> {
             }
         }
     }
+}
 
-    /// The input from `at` on, as an inflater consumes it: all of it when it
-    /// is in memory, a block at a time when it is read.
-    fn from(&self, at: usize) -> std::borrow::Cow<'a, [u8]> {
-        match self {
-            Src::Bytes(_) => self.get(at, usize::MAX),
-            Src::Read(_) => self.get(at, at.saturating_add(READ_BLOCK)),
+/// Bytes a read-by-range [`Reader`] holds past the position asked for (fewer
+/// only where the requested range ends sooner).
+const MIN_AHEAD: usize = 64 << 10;
+
+/// A forward-moving read position over a [`Src`]. An input in memory is
+/// sliced directly; one read by range keeps a single block, refilled — in
+/// place, keeping the bytes it still needs — only when a request runs past
+/// it. A front-to-back walk so reads each byte about once, instead of
+/// allocating and zero-filling a fresh block for every inflate step.
+struct Reader<'a> {
+    src: Src<'a>,
+    /// Input offset of `buf[0]`.
+    base: usize,
+    buf: Vec<u8>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(src: Src<'a>) -> Reader<'a> {
+        Reader {
+            src,
+            base: 0,
+            buf: Vec::new(),
         }
     }
 
-    /// The first position `>= start` where `hit(bytes, i)` holds, reading
-    /// `need` bytes from `i` on (fewer at the end of the input).
-    fn find(&self, start: usize, need: usize, hit: impl Fn(&[u8], usize) -> bool) -> Option<usize> {
-        match self {
-            Src::Bytes(b) => (start..b.len()).find(|&i| hit(b, i)),
-            Src::Read(_) => {
-                let len = self.len();
-                let mut at = start;
-                while at < len {
-                    let end = (at + READ_BLOCK).min(len);
-                    let block = self.get(at, (end + need - 1).min(len));
-                    if let Some(k) = (0..end - at).find(|&k| hit(&block, k)) {
-                        return Some(at + k);
-                    }
-                    at = end;
-                }
-                None
-            }
+    /// The input from `at` up to `end` (both clamped to the input): all of it
+    /// when the input is in memory; when it is read by range, what the block
+    /// holds from `at` on — at least [`MIN_AHEAD`] bytes unless `end` is
+    /// nearer. Inflate's result does not depend on how its input is cut.
+    fn slice(&mut self, at: usize, end: usize) -> &[u8] {
+        let end = end.min(self.src.len());
+        let at = at.min(end);
+        let r = match self.src {
+            Src::Bytes(bytes) => return &bytes[at..end],
+            Src::Read(r) => r,
+        };
+        let held = self.base + self.buf.len();
+        if at < self.base || at.saturating_add(MIN_AHEAD).min(end) > held {
+            self.refill(r, at, end);
         }
+        let stop = end.min(self.base + self.buf.len());
+        &self.buf[at - self.base..stop - self.base]
+    }
+
+    /// Move the block to start at `at` and fill it up to [`READ_BLOCK`]
+    /// bytes (or `end`), keeping what it already holds from `at` on.
+    fn refill(&mut self, r: &dyn ReadAt, at: usize, end: usize) {
+        let held = self.base + self.buf.len();
+        let keep = if (self.base..held).contains(&at) {
+            self.buf.copy_within(at - self.base.., 0);
+            held - at
+        } else {
+            0
+        };
+        let want = (end - at).min(READ_BLOCK).max(keep);
+        self.buf.truncate(keep);
+        self.buf.resize(want, 0);
+        if want > keep {
+            r.read_at(at + keep, &mut self.buf[keep..]);
+        }
+        self.base = at;
+    }
+
+    /// The first position `>= start` where `hit(bytes, k)` holds, `bytes`
+    /// starting at that position's block and holding `need` bytes from `k`
+    /// on (fewer at the end of the input). `need` is at most [`MIN_AHEAD`].
+    fn find(&mut self, start: usize, need: usize, hit: impl Fn(&[u8], usize) -> bool) -> Option<usize> {
+        let len = self.src.len();
+        let mut at = start;
+        while at < len {
+            let bytes = self.slice(at, len);
+            let scan = if at + bytes.len() >= len {
+                bytes.len()
+            } else {
+                bytes.len() + 1 - need
+            };
+            if let Some(k) = (0..scan).find(|&k| hit(bytes, k)) {
+                return Some(at + k);
+            }
+            at += scan;
+        }
+        None
     }
 }
 
@@ -173,14 +228,11 @@ impl<'a> Container<'a> {
         let end = (ch.offset + ch.compressed_len).min(self.src.len());
         let mut dec = Decompress::new(true);
         let mut buf = vec![0u8; block.max(1)];
+        let mut input = Reader::new(self.src);
         loop {
             let (in_before, out_before) = (dec.total_in() as usize, dec.total_out());
             let at = ch.offset + in_before;
-            let input = match self.src {
-                Src::Bytes(_) => self.src.get(at, end),
-                Src::Read(_) => self.src.get(at, end.min(at + READ_BLOCK)),
-            };
-            let Ok(status) = dec.decompress(&input, &mut buf, FlushDecompress::None) else {
+            let Ok(status) = dec.decompress(input.slice(at, end), &mut buf, FlushDecompress::None) else {
                 return false;
             };
             let produced = (dec.total_out() - out_before) as usize;
@@ -230,13 +282,14 @@ impl<'a> Container<'a> {
 
     fn parse_src(src: Src<'a>) -> Result<Container<'a>> {
         let len = src.len();
+        let mut input = Reader::new(src);
         if !src.get(0, 1).starts_with(b"#") {
             return Err(Error::BadSignature(
                 ascii_head(&src.get(0, 32), 32).to_string(),
             ));
         }
         // Signature line runs to the first newline.
-        let nl = src
+        let nl = input
             .find(0, 1, |b, i| b[i] == b'\n')
             .ok_or_else(|| Error::BadSignature("no newline after signature".into()))?;
         let signature = String::from_utf8_lossy(&src.get(0, nl)).trim().to_string();
@@ -245,8 +298,7 @@ impl<'a> Container<'a> {
         }
 
         // Find the first zlib chunk after the signature line.
-        let find_zlib = |start: usize| src.find(start, 2, is_zlib_header);
-        let body_offset = find_zlib(nl + 1).ok_or_else(|| {
+        let body_offset = input.find(nl + 1, 2, is_zlib_header).ok_or_else(|| {
             Error::Decode("no zlib chunk found after header (encrypted NWD?)".into())
         })?;
         let header_blob = src.get(nl + 1, body_offset).to_vec();
@@ -260,7 +312,7 @@ impl<'a> Container<'a> {
         // `try_inflate` validate it (a false positive fails to inflate and the
         // scan continues). Stop at the footer signature line.
         while i + 2 <= len {
-            let Some(cand) = find_zlib(i) else {
+            let Some(cand) = input.find(i, 2, is_zlib_header) else {
                 break;
             };
             // Stop if the footer signature appears before the next candidate.
@@ -271,8 +323,7 @@ impl<'a> Container<'a> {
             {
                 break;
             }
-            let probe =
-                inflate_probe(len - cand, |consumed| src.from(cand + consumed)).map_err(|_| {
+            let probe = inflate_probe(&mut input, cand).map_err(|_| {
                     Error::Inflate(format!(
                         "chunk at 0x{cand:x} inflates past the {} MiB limit",
                         MAX_CHUNK_INFLATED >> 20
@@ -324,14 +375,12 @@ struct TooLarge;
 /// `Ok(None)` = not a zlib stream (a false-positive header); `Err` = a real
 /// stream that is too large to accept.
 ///
-/// `available` is the input's length from the stream start and `from(k)`
-/// the input from `k` bytes in: all of the rest, or as much as the reader
-/// hands out at a time — inflate's result does not depend on how its input
-/// is cut.
-fn inflate_probe<'b>(
-    available: usize,
-    from: impl Fn(usize) -> std::borrow::Cow<'b, [u8]>,
+/// The stream starts at `start` and may run to the end of `input`.
+fn inflate_probe(
+    input: &mut Reader,
+    start: usize,
 ) -> std::result::Result<Option<(usize, usize)>, TooLarge> {
+    let available = input.src.len() - start;
     let mut dec = Decompress::new(true);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -341,7 +390,9 @@ fn inflate_probe<'b>(
             return Ok(None);
         }
         let out_before = dec.total_out();
-        let Ok(status) = dec.decompress(&from(consumed), &mut buf, FlushDecompress::None) else {
+        let at = start + consumed;
+        let Ok(status) = dec.decompress(input.slice(at, start + available), &mut buf, FlushDecompress::None)
+        else {
             return Ok(None);
         };
         if dec.total_out() > MAX_CHUNK_INFLATED as u64 {

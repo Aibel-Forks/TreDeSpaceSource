@@ -52,8 +52,10 @@ const api = {
 
     // compute_normals=false / coarsen=true — the same flags the cooker worker
     // uses for a merged GLB, so cooked output is unchanged.
-    // The call copies the file into wasm memory before the converter runs, so
-    // by its first progress report the JS buffer is a second copy: free it.
+    // The call copies the file into wasm memory before the converter runs, and
+    // the converter reports 0 before it parses anything — so from that first
+    // report on, the JS buffer is a second copy: free it. Later reports carry
+    // the geometry fraction (up to 0.9), then 0.95 per cooked output.
     const reportProgress = (f: number) => {
       releaseBuffer(bytes);
       onProgress(f);
