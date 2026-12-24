@@ -50,10 +50,10 @@ import { clipWgsl } from './scene';
 export function measureSnapWgsl(indexWidth: IndexWidth): string {
   return /* wgsl */ `
 // one packed 36-byte cull record (cullWgsl layout, raw words): center xyz,
-// radius, cone, index_count, first_index, pad, base_vertex
+// radius, cone, index_count, first_index, colour group, base_vertex
 const SNAP_MESHLET_WORDS = 9u;
-// one MeshletInfo record (pack.ts INFO_STRIDE_WORDS): aabb_min xyz, cg,
-// aabb_scale xyz, item
+// one MeshletInfo record (pack.ts INFO_STRIDE_WORDS): aabb_min xyz, colour
+// entry, aabb_scale xyz, item
 const SNAP_INFO_WORDS = 8u;
 struct ItemState {
   flags: u32,
@@ -78,6 +78,8 @@ struct SnapParams {
 @group(0) @binding(7) var<uniform> sp: SnapParams;
 // ModelUni.info (scene.ts): x = this model's global item id base
 @group(0) @binding(8) var<uniform> model_info: vec4u;
+// colour per group, then colour + rotation pairs for placed meshlets
+@group(0) @binding(10) var<storage, read> cg_colors: array<vec4f>;
 ${clipWgsl(9)}
 
 fn geo_center(mi: u32) -> vec3f {
@@ -95,6 +97,14 @@ fn info_min(mi: u32) -> vec3f {
 fn info_scale(mi: u32) -> vec3f {
   let o = mi * SNAP_INFO_WORDS + 4u;
   return vec3f(bitcast<f32>(info_words[o]), bitcast<f32>(info_words[o + 1u]), bitcast<f32>(info_words[o + 2u]));
+}
+// Unit quaternion of a meshlet drawn from a shared shape: its colour entry
+// differs from its colour group, and the rotation is the entry after it
+// (scene.ts placed_rotation). No rotation for everything else.
+fn placed_rotation(mi: u32) -> vec4f {
+  let entry = info_words[mi * SNAP_INFO_WORDS + 3u];
+  if (entry == geo[mi * SNAP_MESHLET_WORDS + 7u]) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  return cg_colors[entry + 1u];
 }
 fn info_item(mi: u32) -> u32 { return info_words[mi * SNAP_INFO_WORDS + 7u]; }
 
@@ -143,11 +153,17 @@ fn ray_tri(o: vec3f, d: vec3f, A: vec3f, B: vec3f, C: vec3f) -> vec4f {
   return vec4f(t, u, v, 1.0);
 }
 
-// One meshlet-local vertex → world space (dequant + committed item transform).
-fn vert_world(base_vertex: u32, amin: vec3f, ascale: vec3f, local: u32, tid: u32) -> vec3f {
+// One meshlet-local vertex → world space (dequant + placement rotation +
+// committed item transform).
+fn vert_world(base_vertex: u32, amin: vec3f, ascale: vec3f, rot: vec4f, local: u32, tid: u32) -> vec3f {
   let v = qverts[base_vertex + local];
   let q = vec3f(f32(v.x & 0xffffu), f32(v.x >> 16u), f32(v.y & 0xffffu));
-  var world = amin + q * ascale;
+  var offset = q * ascale;
+  if (any(rot.xyz != vec3f(0.0))) {
+    let t = 2.0 * cross(rot.xyz, offset);
+    offset = offset + rot.w * t + cross(rot.xyz, t);
+  }
+  var world = amin + offset;
   if (tid != 0u) {
     world = (transforms[tid] * vec4f(world, 1.0)).xyz;
   }
@@ -199,15 +215,16 @@ fn snapMin(@builtin(global_invocation_id) gid: vec3u) {
   if (sphere_miss(c, r)) { return; }
   let amin = info_min(mi);
   let ascale = info_scale(mi);
+  let rot = placed_rotation(mi);
   let bv = geo_base_vertex(mi);
   let fi = geo_first_index(mi);
   let o = sp.ray_origin.xyz;
   let d = sp.ray_dir.xyz;
   let tris = geo_index_count(mi) / 3u;
   for (var tri = 0u; tri < tris; tri++) {
-    let A = vert_world(bv, amin, ascale, local_index(fi, tri, 0u), st.tidx);
-    let B = vert_world(bv, amin, ascale, local_index(fi, tri, 1u), st.tidx);
-    let C = vert_world(bv, amin, ascale, local_index(fi, tri, 2u), st.tidx);
+    let A = vert_world(bv, amin, ascale, rot, local_index(fi, tri, 0u), st.tidx);
+    let B = vert_world(bv, amin, ascale, rot, local_index(fi, tri, 1u), st.tidx);
+    let C = vert_world(bv, amin, ascale, rot, local_index(fi, tri, 2u), st.tidx);
     let sane = !(outside_sphere(A, c, r) || outside_sphere(B, c, r) || outside_sphere(C, c, r));
     if (sane) {
       let h = ray_tri(o, d, A, B, C);
@@ -233,6 +250,7 @@ fn snapWrite(@builtin(global_invocation_id) gid: vec3u) {
   if (sphere_miss(c, r)) { return; }
   let amin = info_min(mi);
   let ascale = info_scale(mi);
+  let rot = placed_rotation(mi);
   let bv = geo_base_vertex(mi);
   let fi = geo_first_index(mi);
   let best_t = bitcast<f32>(atomicLoad(&result[0]));
@@ -243,9 +261,9 @@ fn snapWrite(@builtin(global_invocation_id) gid: vec3u) {
     let ia = local_index(fi, tri, 0u);
     let ib = local_index(fi, tri, 1u);
     let ic = local_index(fi, tri, 2u);
-    let A = vert_world(bv, amin, ascale, ia, st.tidx);
-    let B = vert_world(bv, amin, ascale, ib, st.tidx);
-    let C = vert_world(bv, amin, ascale, ic, st.tidx);
+    let A = vert_world(bv, amin, ascale, rot, ia, st.tidx);
+    let B = vert_world(bv, amin, ascale, rot, ib, st.tidx);
+    let C = vert_world(bv, amin, ascale, rot, ic, st.tidx);
     let sane = !(outside_sphere(A, c, r) || outside_sphere(B, c, r) || outside_sphere(C, c, r));
     if (sane) {
       let h = ray_tri(o, d, A, B, C);

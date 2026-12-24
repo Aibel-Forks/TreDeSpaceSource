@@ -665,7 +665,11 @@ pub fn to_cooker_model(merged: step_core::glb::MergedData) -> cooker_core::Merge
             parent_id: (parent != 0).then_some(parent),
         })
         .collect();
-    cooker_core::MergedModel { nodes, hierarchy }
+    cooker_core::MergedModel {
+        nodes,
+        hierarchy,
+        placements: Vec::new(),
+    }
 }
 
 /// glTF Y-up `xyz` triples → the cooker's Z-up `[x, -z, y]`, reusing the

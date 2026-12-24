@@ -39,6 +39,9 @@ export function parsedBytes(p: ParsedModel): number {
   if (p.cells) {
     n += bytesOfTables(p.cells);
   }
+  if (p.shared) {
+    n += bytesOfTables(p.shared) + bytesOfTables(p.shared.library);
+  }
   return n;
 }
 

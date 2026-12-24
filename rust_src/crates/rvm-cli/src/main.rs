@@ -129,6 +129,7 @@ fn main() -> anyhow::Result<()> {
         highlight_instance: args.highlight_instance,
         dry_run: args.dry_run,
         extract_json: args.extract_json,
+        share_repeats: false,
         source_name,
     };
 

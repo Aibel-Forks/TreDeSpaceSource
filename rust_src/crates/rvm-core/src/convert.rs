@@ -42,6 +42,10 @@ pub struct ConvertOptions {
     /// matrix, FacetGroups reduced to counts) plus a `base.json` index. Takes
     /// precedence over `mode`; honours `level` for the per-site split and `dry_run`.
     pub extract_json: bool,
+    /// Find items that are copies of each other and pass their placements to the
+    /// cook hook ([`crate::glb_writer::MergedData::placements`]). Only the cooked
+    /// path reads them; the geometry handed over is the same either way.
+    pub share_repeats: bool,
     /// Original input name recorded in `status_file.json` (the source RVM basename).
     pub source_name: String,
 }
@@ -63,6 +67,7 @@ impl Default for ConvertOptions {
             highlight_instance: false,
             dry_run: false,
             extract_json: false,
+            share_repeats: false,
             source_name: String::new(),
         }
     }
@@ -121,6 +126,28 @@ pub fn convert_cooked(
 ) -> Result<ConvertReport, String> {
     let mut parser = RvmParser::new(opts);
     parser.set_cook_hook(cook);
+    parser
+        .run(input, sink, progress)
+        .map_err(|e| e.to_string())?;
+    Ok(parser.into_report())
+}
+
+/// [`convert_cooked`] that also shows every item to `items` before the merged
+/// build bakes it, with each primitive's source shape and matrix still in place
+/// ([`crate::rvm_parser::NodePrim::shape`]). Output is the same as without it.
+/// An item is one draw range: insulation and obstruction parts are already
+/// split off, and its id is the one `cook` sees for the same site.
+pub fn convert_cooked_observed(
+    input: Box<dyn InputHandle>,
+    sink: &mut dyn OutputSink,
+    opts: &ConvertOptions,
+    progress: &mut dyn FnMut(&Progress),
+    cook: crate::rvm_parser::CookHook,
+    items: crate::rvm_parser::ItemHook,
+) -> Result<ConvertReport, String> {
+    let mut parser = RvmParser::new(opts);
+    parser.set_cook_hook(cook);
+    parser.set_item_hook(items);
     parser
         .run(input, sink, progress)
         .map_err(|e| e.to_string())?;

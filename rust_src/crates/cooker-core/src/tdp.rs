@@ -1,4 +1,4 @@
-//! Cooked `.tdp` (CADM v7–v9) → coarse variant, with no source file needed.
+//! Cooked `.tdp` (CADM v7–v10) → coarse variant, with no source file needed.
 //!
 //! Reads a packed model back into cooker memory, then runs the SAME coarsen →
 //! meshletize → pack pipeline the GLB path uses. The input file's item table,
@@ -26,6 +26,7 @@ use crate::cook::{
     build_quantized_streams, coarsen_cg, meshletize_cg, pack_binary, CoarsenOptions, ColorGroup,
     CookProgress, RangeTicker,
 };
+use crate::share::PlacementEntry;
 
 /// Weld grid pitch in world units (meters). Coarser than the per-meshlet
 /// quantization step of any realistically sized meshlet, far finer than the
@@ -82,6 +83,7 @@ pub fn coarsen_tdp_with_progress(
         &f.id_item_table,
         &f.root_name,
         &f.cell_table,
+        &f.placements,
     )
 }
 
@@ -98,6 +100,8 @@ struct TdpFile {
     name_pool: Vec<u8>,
     id_item_table: Vec<IdItemEntry>,
     cell_table: Vec<CellEntry>,
+    /// Items drawn from the shape library, which is then the last colour group.
+    placements: Vec<PlacementEntry>,
 }
 
 impl TdpFile {
@@ -105,7 +109,7 @@ impl TdpFile {
         let header: ModelFileHeader = read_pod(b, 0)?;
         anyhow::ensure!(header.magic == MAGIC, "not a CADM file");
         let ver = header.format_version;
-        anyhow::ensure!((7..=9).contains(&ver), "unsupported CADM version {ver}");
+        anyhow::ensure!((7..=10).contains(&ver), "unsupported CADM version {ver}");
 
         let bounds = (header.bounds_min, header.bounds_max);
         let dense = if ver >= 8 {
@@ -120,13 +124,29 @@ impl TdpFile {
         } else {
             Vec::new()
         };
+        let placements: Vec<PlacementEntry> = if ver >= 10 {
+            let off = read_pod::<u64>(b, 256)? as usize;
+            let count = read_pod::<u32>(b, 264)? as usize;
+            let library: u32 = read_pod(b, 268)?;
+            anyhow::ensure!(
+                library + 1 == header.color_group_count,
+                "shape library is not the last colour group"
+            );
+            read_pod_slice(b, off, count)?
+        } else {
+            Vec::new()
+        };
         let root_name = header
             .root_name_str()
             .map_err(|_| anyhow!("root name is not valid UTF-8"))?
             .to_string();
 
-        // v8 appends dense bounds (+24), v9 the cell-table pointer (+16).
-        let cg_array_off = 216 + if ver >= 8 { 24 } else { 0 } + if ver >= 9 { 16 } else { 0 };
+        // v8 appends dense bounds (+24), v9 the cell-table pointer (+16), v10
+        // the placement-table pointer (+16).
+        let cg_array_off = 216
+            + if ver >= 8 { 24 } else { 0 }
+            + if ver >= 9 { 16 } else { 0 }
+            + if ver >= 10 { 16 } else { 0 };
         let n_cg = header.color_group_count as usize;
         let mut color_groups = Vec::with_capacity(n_cg);
         for i in 0..n_cg {
@@ -172,6 +192,7 @@ impl TdpFile {
             name_pool,
             id_item_table,
             cell_table,
+            placements,
         })
     }
 }
@@ -277,23 +298,9 @@ fn read_color_group(b: &[u8], cgh: &ColorGroupHeader) -> Result<ColorGroup> {
         dr_counts.push(indices.len() as u32 - dr_starts[di]);
     }
 
-    Ok(ColorGroup {
-        base_color: cgh.color,
-        positions,
-        indices,
-        dr_ids,
-        dr_starts,
-        dr_counts,
-        dr_meshlet_starts: Vec::new(),
-        dr_meshlet_counts: Vec::new(),
-        meshlet_descs: Vec::new(),
-        meshlet_verts: Vec::new(),
-        meshlet_tris: Vec::new(),
-        meshlet_bounds: Vec::new(),
-        normals: Vec::new(),
-        meshlet_positions: Vec::new(),
-        meshlet_normals: Vec::new(),
-    })
+    Ok(ColorGroup::from_geometry(
+        cgh.color, positions, indices, dr_ids, dr_starts, dr_counts,
+    ))
 }
 
 // ── Bounds-checked reads ──────────────────────────────────────────────────────

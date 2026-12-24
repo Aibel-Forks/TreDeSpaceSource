@@ -63,7 +63,7 @@ own. Key facts, kept here so the port history isn't lost:
   two-pass HiZ occlusion, TAA (Halton jitter + accumulation), MSAA per-sample
   edges, VBAO. Within 5–10 % of the native Vulkan renderer.
 - **Worker model DB** (`src/lib/modeldb/modeldbWorker.ts` via comlink): cooked `.tdp`
-  parsing (CADM v7–v9, meshopt-decoded), item states (12 B: flags/color/
+  parsing (CADM v7–v10, meshopt-decoded), item states (12 B: flags/color/
   transform idx), transform pool, selection ops, hierarchy paths, bounds.
 - **State**: tiny `createStore` (useSyncExternalStore) stores per domain,
   localStorage persistence where it matters; actions modules own mutation.
@@ -535,8 +535,16 @@ own. Key facts, kept here so the port history isn't lost:
   per-cell AABB + item start/count. Source ids and the id->item table are
   untouched, so hierarchy, selection and colour semantics do not change — only
   packing order. Always on (the wasm cooker passes `spatial_order: true`),
-  ~2 KB/model, free at runtime; the loader accepts v7-v9
+  ~2 KB/model, free at runtime; the loader accepts v7-v10
   (`src/lib/model/format.ts`).
+- **v10** adds **shared shapes** (+16 B header: placement table offset u64,
+  count u32, library colour-group index u32). The last colour group is then the
+  shape library: one draw range per shape, in shape-local coordinates, owned by
+  no item. The table holds 36 B per placed item (dense item, shape, quaternion
+  xyzw, translation) in item order; a placed item keeps its own draw range with
+  zero triangles, so every other table equals the v9 file's. Only written when
+  something is shared, today only by the RVM import option. See "Item-level
+  instancing".
 - **In-browser cooking is live** (`src/lib/cooker/cookerWorker.ts` → the Rust wasm
   cooker in `src/lib/cooker/wasm/`, byte-identical to the reference cooker):
   GLBs are cooked to CADM on a worker, no offline `cad-cook` step. A merged
@@ -2271,6 +2279,77 @@ shelved 2026-06-20) and instancing broke even at best. Keep gpu-instanced GLB in
 download/storage format if network size ever matters (bake it out at cook
 time), noting the baked-out result inherits the per-primitive item
 granularity and its worse meshlet fill.
+
+## Item-level instancing (CADM v10, RVM, experimental)
+
+Repeated whole items share vertex and index bytes; nothing else changes. Off by
+default: Import Manager → RVM → "Share repeated parts". Its difference from the
+rejected experiment above is that items are never split, so meshlet count, fill
+and draw work are those of the unshared file.
+
+- **Import**: the parser runs the matcher below per output file and hands the
+  placements to the cooker next to the complete geometry
+  (`ConvertOptions::share_repeats` → `MergedModel::placements`). So import time
+  and memory do not benefit; only the output does. Shapes are never shared
+  between files, which load and unload on their own.
+- **Cooker** (`cooker-core/src/share.rs`) runs after all tables and bounds are
+  made. It trusts no match: each copy is compared corner by corner with the
+  shape (2 mm), because equal parameters can tessellate differently (caps
+  dropped at connections, seams turned to a neighbour). Up to 8 variants per
+  source shape; the rest keep their own triangles. The coarse variant simplifies
+  the library, so both variants have the same placements. The coarse tiny-item
+  cut then judges the shape's box, not the turned item's.
+- **Packing** (`pack.ts`, `placement.ts`) writes a shape's vertices and indices
+  once and normal cull/info records per item, already in world space, so culling
+  does not know about placements. The rotation is needed only by the vertex
+  decode. It sits in the colour table: the colour groups first, as ever, then
+  (colour, quaternion) pairs, one per distinct group and rotation. A colour
+  index past the group count (`ModelUni.info.z >> 1`) means "rotation in the next
+  entry". No new binding for the draw, no extra read for unshared models. The
+  snap compute reads the table too and now uses all 8 storage buffers of the
+  default limit.
+- **Precision**: `(aabb_min - origin) + rotate(q * scale)`, so the rebase still
+  happens before anything large is added.
+- **Edits** stay in the transform pool on top of the placement; `tidx` is not
+  used for it.
+- **Mixed residency** charges a shape to the first item that needs it
+  (`sharedShapeCosts`) and keeps it only while a packed item uses it.
+- **Huldra** (22,605 items): 18,692 placed; vertex + index bytes 8.62 → 4.42 MB,
+  with the unchanged 2.68 MB of meshlet records 37 % less in total; files 8.26 →
+  6.09 MB. Frame time has not been measured.
+
+### Report
+
+
+The experiment above shared single *primitives*, which split items into more,
+emptier meshlets. Sharing whole *items* leaves the meshlet records as they are
+and only shares vertex and index bytes. What that gives depends on how much real
+projects repeat; this report measures it without changing any import.
+
+```text
+cd rust_src
+cargo run --release -p rvm-wasm --features optimize --example instance_report -- <file.rvm | folder>...
+```
+
+Give all files of a project in one run (`--check` also proves the output is
+unchanged and shows what matching costs; `--json <path>` saves the numbers; no
+arguments lists every option).
+
+- **Matching** (`rvm-core/src/item_match.rs`): an item becomes an ordered list
+  of world-space control points — a few per parametric primitive, every vertex
+  of a facet group. Items with the same structure (kinds, polygon / contour /
+  vertex counts) are fitted with one rotation, and every point must land within
+  the tolerance. No frame is taken from a primitive, so rotations baked into
+  vertices match too. Mirrored items and items with another vertex order are not
+  matched; near misses are counted by reason.
+- **Sizes** come from the cooked file and the viewer's own layout
+  (drawLayout.ts, pack.ts): 8 B per vertex, 3 B per triangle and 100 B per
+  meshlet on vertex pull. A placement costs 48 B; a shape is shared only when
+  that pays.
+- **Huldra samples** (22,605 items, 1 mm): 45 % of the geometry bytes, 34 % of
+  geometry + meshlet records. Sharing across zones adds 0.1 points. One small
+  platform — not a basis for a decision.
+- NWD, STEP and IFC are not covered.
 
 ## VRAM budget & residency — LIVE (v2, 2026-09)
 

@@ -53,7 +53,22 @@ pub fn to_cooker_model(merged: rvm_core::MergedData) -> cooker_core::MergedModel
             parent_id: (parent != 0).then_some(parent),
         })
         .collect();
-    cooker_core::MergedModel { nodes, hierarchy }
+    // Placements come straight from the RVM matrices, which are Z-up already.
+    let placements = merged
+        .placements
+        .into_iter()
+        .map(|p| cooker_core::MergedPlacement {
+            id: p.id,
+            shape: p.shape,
+            rotation: p.placement.rotation,
+            translation: p.placement.translation,
+        })
+        .collect();
+    cooker_core::MergedModel {
+        nodes,
+        hierarchy,
+        placements,
+    }
 }
 
 /// glTF Y-up → the cooker's Z-up, in place (the buffer is reused, not copied).
@@ -174,6 +189,8 @@ pub struct Options {
     /// Extract the RVM structure as JSON (`<site>.json` + `base.json`) instead of GLB.
     /// Overrides `mode`; honours `level`.
     pub extract_json: bool,
+    /// Store the triangles of repeated items once (`.tdp` output only).
+    pub share_repeats: bool,
 }
 
 #[wasm_bindgen]
@@ -196,6 +213,7 @@ impl Options {
             highlight_instance: false,
             dry_run: false,
             extract_json: false,
+            share_repeats: false,
         }
     }
 }
@@ -227,6 +245,7 @@ fn to_core(o: &Options, source_name: String) -> ConvertOptions {
         highlight_instance: o.highlight_instance,
         dry_run: o.dry_run,
         extract_json: o.extract_json,
+        share_repeats: o.share_repeats,
         source_name,
     }
 }

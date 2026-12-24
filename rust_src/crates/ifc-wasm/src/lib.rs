@@ -328,7 +328,11 @@ pub fn to_cooker_model(merged: ifc_core::glb::MergedData) -> cooker_core::Merged
             parent_id: parent,
         })
         .collect();
-    cooker_core::MergedModel { nodes, hierarchy }
+    cooker_core::MergedModel {
+        nodes,
+        hierarchy,
+        placements: Vec::new(),
+    }
 }
 
 /// Cook a merged model into the full `.tdp` (and, when asked, the coarse

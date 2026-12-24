@@ -16,6 +16,7 @@ use cad_format::{
 };
 
 use crate::glb;
+use crate::share::{share_repeats, PlacementEntry};
 
 // Meshlet build parameters — identical to the reference cooker.
 const MAX_VERTICES: usize = 64;
@@ -182,6 +183,42 @@ pub(crate) struct ColorGroup {
     pub(crate) meshlet_normals: Vec<u8>,
 }
 
+impl ColorGroup {
+    /// A group with geometry and draw ranges but no meshlet streams yet.
+    pub(crate) fn from_geometry(
+        base_color: [f32; 4],
+        positions: Vec<[f32; 3]>,
+        indices: Vec<u32>,
+        dr_ids: Vec<u32>,
+        dr_starts: Vec<u32>,
+        dr_counts: Vec<u32>,
+    ) -> Self {
+        ColorGroup {
+            base_color,
+            positions,
+            indices,
+            dr_ids,
+            dr_starts,
+            dr_counts,
+            dr_meshlet_starts: Vec::new(),
+            dr_meshlet_counts: Vec::new(),
+            meshlet_descs: Vec::new(),
+            meshlet_verts: Vec::new(),
+            meshlet_tris: Vec::new(),
+            meshlet_bounds: Vec::new(),
+            normals: Vec::new(),
+            meshlet_positions: Vec::new(),
+            meshlet_normals: Vec::new(),
+        }
+    }
+
+    /// The indices of draw range `dr`.
+    pub(crate) fn range_indices(&self, dr: usize) -> &[u32] {
+        let start = self.dr_starts[dr] as usize;
+        &self.indices[start..start + self.dr_counts[dr] as usize]
+    }
+}
+
 /// A model handed to the cooker in memory: merged single-material nodes plus
 /// the id hierarchy. This is the cooker's real input — [`cook`] is just the
 /// adapter that decodes a merged GLB into one of these.
@@ -200,6 +237,23 @@ pub(crate) struct ColorGroup {
 pub struct MergedModel {
     pub nodes: Vec<MergedNode>,
     pub hierarchy: Vec<MergedHierarchyEntry>,
+    /// Items that are copies of each other, for storing their triangles once
+    /// (format v10). Empty = every item keeps its own, as before. The geometry
+    /// in `nodes` is complete either way.
+    pub placements: Vec<MergedPlacement>,
+}
+
+/// "Item `id` is source shape `shape`, moved by `x -> rotation * x +
+/// translation`." Items with the same `shape` are copies of each other. The
+/// motion is rigid (no mirroring or scale) and maps into the space of the
+/// model's positions (world, Z-up).
+#[derive(Clone, Copy, Debug)]
+pub struct MergedPlacement {
+    pub id: u32,
+    pub shape: u32,
+    /// Rotation matrix, row by row.
+    pub rotation: [[f64; 3]; 3],
+    pub translation: [f64; 3],
 }
 
 /// One merged node: a single-material geometry blob and the items inside it.
@@ -283,7 +337,11 @@ pub fn merged_model_from_glb(glb_bytes: &[u8]) -> Result<MergedModel> {
         });
     }
 
-    Ok(MergedModel { nodes, hierarchy })
+    Ok(MergedModel {
+        nodes,
+        hierarchy,
+        placements: Vec::new(),
+    })
 }
 
 /// Cook an in-memory [`MergedModel`] into packed `.model` bytes.
@@ -379,6 +437,9 @@ struct Prepared {
     /// Diagonal of the dense box — the coarsen pass's tiny-item cut scale.
     /// Only computed when a coarse variant was requested.
     dense_diag: f32,
+    /// Items drawn from the shape library (v10); the library is then the last
+    /// of `color_groups`. Empty = no library.
+    placements: Vec<PlacementEntry>,
 }
 
 /// Steps 1–5 of the cook: normalise the hierarchy, build colour groups, bin
@@ -388,6 +449,7 @@ fn prepare(model: MergedModel, opts: CookOptions, want_coarse: bool) -> Result<P
     let MergedModel {
         nodes,
         mut hierarchy,
+        placements: placement_sources,
     } = model;
     anyhow::ensure!(
         nodes.iter().any(|n| !n.draw_ranges.is_empty()),
@@ -425,23 +487,14 @@ fn prepare(model: MergedModel, opts: CookOptions, want_coarse: bool) -> Result<P
             dr_counts.push(dr.index_count);
         }
 
-        color_groups.push(ColorGroup {
+        color_groups.push(ColorGroup::from_geometry(
             base_color,
             positions,
             indices,
             dr_ids,
             dr_starts,
             dr_counts,
-            dr_meshlet_starts: Vec::new(),
-            dr_meshlet_counts: Vec::new(),
-            meshlet_descs: Vec::new(),
-            meshlet_verts: Vec::new(),
-            meshlet_tris: Vec::new(),
-            meshlet_bounds: Vec::new(),
-            normals: Vec::new(),
-            meshlet_positions: Vec::new(),
-            meshlet_normals: Vec::new(),
-        });
+        ));
     }
 
     // 3.2 Per-item world AABBs, taken from the FULL geometry before any
@@ -571,6 +624,18 @@ fn prepare(model: MergedModel, opts: CookOptions, want_coarse: bool) -> Result<P
         })
         .unwrap_or(0.0);
 
+    // 7. Shape library. Last, so every table and box above comes from the full
+    // geometry and is the same with and without sharing. v10 builds on the v8
+    // and v9 header fields, so it is only written when those are.
+    let can_share = opts.dense_bounds && opts.spatial_order;
+    let mut placements = Vec::new();
+    if can_share && !placement_sources.is_empty() {
+        if let Some(shared) = share_repeats(&mut color_groups, &all_items, &placement_sources) {
+            color_groups.push(shared.library);
+            placements = shared.placements;
+        }
+    }
+
     Ok(Prepared {
         color_groups,
         root_name,
@@ -582,6 +647,7 @@ fn prepare(model: MergedModel, opts: CookOptions, want_coarse: bool) -> Result<P
         bounds,
         dense: dense_box.filter(|_| opts.dense_bounds),
         dense_diag,
+        placements,
     })
 }
 
@@ -620,6 +686,7 @@ fn finish(p: &mut Prepared, compute_normals: bool, ticker: &mut RangeTicker) -> 
         &p.id_item_table,
         &p.root_name,
         &p.cell_table,
+        &p.placements,
     )?;
     Ok(CookOutput {
         bytes,
@@ -1047,6 +1114,7 @@ pub(crate) fn pack_binary(
     id_item_table: &[IdItemEntry],
     root_name: &str,
     cell_table: &[CellEntry],
+    placements: &[PlacementEntry],
 ) -> Result<Vec<u8>> {
     let cg_header_size = std::mem::size_of::<ColorGroupHeader>();
     let n_cg = color_groups.len();
@@ -1055,10 +1123,18 @@ pub(crate) fn pack_binary(
     // offset is unchanged, only the color-group array moves from 216 to 240.
     // v9 appends the cell-table pointer after that (offset u64 + count u32 +
     // pad), moving the array to 256. Older readers ignore what they do not know.
+    // v10 appends the placement-table pointer (offset u64 + count u32 + the
+    // library's colour-group index u32), moving it to 272.
     let v9 = !cell_table.is_empty();
+    let v10 = !placements.is_empty();
+    anyhow::ensure!(
+        !v10 || (v9 && dense.is_some()),
+        "shared shapes need the cell table and dense bounds"
+    );
     let header_size: usize = ModelFileHeader::color_groups_offset() as usize
         + if dense.is_some() { 24 } else { 0 }
-        + if v9 { 16 } else { 0 };
+        + if v9 { 16 } else { 0 }
+        + if v10 { 16 } else { 0 };
     let cg_headers_start: usize = header_size;
     let mut offset: u64 = cg_headers_start as u64 + n_cg as u64 * cg_header_size as u64;
 
@@ -1137,7 +1213,8 @@ pub(crate) fn pack_binary(
     let id_item_off = hier_entries_off + fmt_hier.len() as u64 * 16;
     // v9 cell table last — a fixed-size trailer that older readers never look at
     let cell_table_off = id_item_off + id_item_table.len() as u64 * 8;
-    let total_size = cell_table_off + cell_table.len() as u64 * 32;
+    let placements_off = cell_table_off + cell_table.len() as u64 * 32;
+    let total_size = placements_off + std::mem::size_of_val(placements) as u64;
 
     let (bounds_min, bounds_max) = bounds;
 
@@ -1146,7 +1223,9 @@ pub(crate) fn pack_binary(
     {
         let mut h = ModelFileHeader::zeroed();
         h.magic = MAGIC;
-        h.format_version = if v9 {
+        h.format_version = if v10 {
+            FORMAT_VERSION + 3
+        } else if v9 {
             FORMAT_VERSION + 2
         } else if dense.is_some() {
             FORMAT_VERSION + 1
@@ -1168,6 +1247,17 @@ pub(crate) fn pack_binary(
             // cell-table pointer at 240: offset u64, count u32, pad u32
             write_at(&mut buf, 240, &cell_table_off.to_ne_bytes());
             write_at(&mut buf, 248, &(cell_table.len() as u32).to_ne_bytes());
+        }
+        if v10 {
+            // placement pointer at 256: offset u64, count u32, library group u32
+            write_at(&mut buf, 256, &placements_off.to_ne_bytes());
+            write_at(&mut buf, 264, &(placements.len() as u32).to_ne_bytes());
+            write_at(&mut buf, 268, &(n_cg as u32 - 1).to_ne_bytes());
+            write_at(
+                &mut buf,
+                placements_off as usize,
+                bytemuck::cast_slice(placements),
+            );
         }
     }
     if v9 {

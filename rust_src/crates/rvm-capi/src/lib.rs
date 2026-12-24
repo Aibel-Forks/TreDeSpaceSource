@@ -174,6 +174,7 @@ pub unsafe extern "C" fn rvm2glb_convert(
         highlight_instance: o.highlight_instance,
         dry_run: o.dry_run,
         extract_json: o.extract_json,
+        share_repeats: false,
         source_name,
     };
 

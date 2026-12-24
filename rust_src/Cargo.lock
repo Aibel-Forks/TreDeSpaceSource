@@ -1341,9 +1341,13 @@ dependencies = [
 name = "rvm-wasm"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
+ "cad-format",
  "console_error_panic_hook",
  "cooker-core",
+ "meshopt 0.7.0",
  "rvm-core",
+ "serde_json",
  "wasm-bindgen",
 ]
 

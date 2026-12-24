@@ -6,6 +6,7 @@ import { buildGlb, type ExportNode, type ExportPrimitive, writeGlb } from '../mo
 import { type IfcSink, writeIfc, writeIfcHierarchy } from '../model/ifcWrite';
 import { bakeMatrices, exportTreeToFlat, flatTransferables, type MergedFlatModel } from '../model/mergedFlat';
 import { packModel } from '../model/pack';
+import { rotateByQuaternion, rotationOffset } from '../model/placement';
 import { opfsOpenByteStream, opfsOpenTextStream } from '../opfs/opfsSyncWrite';
 import { clipCulledSphere } from '../render/clipCull';
 import type { IndexWidth } from '../render/drawLayout';
@@ -52,11 +53,12 @@ const KEY_ITEM_STRIDE = 2 ** 32;
 /** Meshlet vertex cap (cook.rs MAX_VERTICES). */
 const MAX_MESHLET_VERTICES = 64;
 
-/** Exact vertex count of meshlet `mi`: the pack lays meshlet vertices out back
- *  to back, so it is the next meshlet's base vertex minus this one's. The last
- *  meshlet has no successor and takes the tight upper bound instead — its
- *  index count (every meshlet vertex is referenced by a triangle) capped by
- *  the meshlet vertex limit; any layout surprise falls back to that bound too. */
+/** Vertex count of meshlet `mi`, or a little more: the pack lays meshlet
+ *  vertices out back to back, so it is the next meshlet's base vertex minus
+ *  this one's. The last meshlet has no successor and takes the tight upper
+ *  bound instead — its index count (every meshlet vertex is referenced by a
+ *  triangle) capped by the meshlet vertex limit; so does one whose successor
+ *  reuses the vertices of a shared shape, or any other layout surprise. */
 function meshletVertexCount(cullU: Uint32Array, mi: number, meshletCount: number, indexCount: number): number {
   const cap = Math.min(indexCount, MAX_MESHLET_VERTICES);
   if (mi + 1 >= meshletCount) {
@@ -302,6 +304,7 @@ export const exportApi = {
         const sx = infoF[o + 4],
           sy = infoF[o + 5],
           sz = infoF[o + 6];
+        const rot = rotationOffset(infoU[o + 3], cullU[mi * 9 + 7]);
         const indexCount = cullU[mi * 9 + 5];
         const firstIndex = cullU[mi * 9 + 6];
         const baseVertex = cullU[mi * 9 + 8];
@@ -314,9 +317,15 @@ export const exportApi = {
           if (remapGen[local] !== gen) {
             remapGen[local] = gen;
             const v = (baseVertex + local) * 4;
-            let x = mnx + posQ[v] * sx;
-            let y = mny + posQ[v + 1] * sy;
-            let z = mnz + posQ[v + 2] * sz;
+            let x = posQ[v] * sx;
+            let y = posQ[v + 1] * sy;
+            let z = posQ[v + 2] * sz;
+            if (rot >= 0) {
+              [x, y, z] = rotateByQuaternion(cgColors, rot, x, y, z);
+            }
+            x += mnx;
+            y += mny;
+            z += mnz;
             if (t) {
               const wx = t[ts] * x + t[ts + 4] * y + t[ts + 8] * z + t[ts + 12];
               const wy = t[ts + 1] * x + t[ts + 5] * y + t[ts + 9] * z + t[ts + 13];

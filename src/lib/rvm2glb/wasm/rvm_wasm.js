@@ -184,6 +184,14 @@ export class Options {
         return ret !== 0;
     }
     /**
+     * Store the triangles of repeated items once (`.tdp` output only).
+     * @returns {boolean}
+     */
+    get share_repeats() {
+        const ret = wasm.__wbg_get_options_share_repeats(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * @returns {number}
      */
     get tolerance() {
@@ -280,6 +288,13 @@ export class Options {
      */
     set remove_empty(arg0) {
         wasm.__wbg_set_options_remove_empty(this.__wbg_ptr, arg0);
+    }
+    /**
+     * Store the triangles of repeated items once (`.tdp` output only).
+     * @param {boolean} arg0
+     */
+    set share_repeats(arg0) {
+        wasm.__wbg_set_options_share_repeats(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0

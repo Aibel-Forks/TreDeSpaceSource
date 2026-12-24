@@ -26,6 +26,8 @@ export interface RvmOptions {
   includeLines: boolean;
   lineWidth: number;
   alignElements: boolean;
+  /** Store the triangles of repeated items once (CADM v10). */
+  shareRepeats: boolean;
 }
 
 export interface RvmProgress {
@@ -85,6 +87,7 @@ const api = {
     o.include_line = opts.includeLines;
     o.line_width = opts.lineWidth;
     o.align_segments = opts.alignElements;
+    o.share_repeats = opts.shareRepeats;
 
     // The core's open/write/close callbacks are synchronous (called from
     // inside wasm), so no promise can progress here until the conversion

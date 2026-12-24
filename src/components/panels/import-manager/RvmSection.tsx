@@ -128,6 +128,13 @@ export function RvmSection() {
               checked={rvm.alignElements}
               onChange={(v) => act.setRvmOptions({ alignElements: v })}
             />
+            <Checkbox
+              label="Share repeated parts (experimental)"
+              shortcut="assets.rvm.shareRepeats"
+              tooltip="Store the triangles of identical items once instead of per item — less GPU memory and smaller files, same picture"
+              checked={rvm.shareRepeats}
+              onChange={(v) => act.setRvmOptions({ shareRepeats: v })}
+            />
             <div className="flex gap-2">
               <Button
                 icon={<IconUpload size={14} />}

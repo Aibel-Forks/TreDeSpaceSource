@@ -30,3 +30,9 @@ console_error_panic_hook = "0.1"
 [dev-dependencies]
 # byte-parity test: GLB path vs direct path (tests/direct_cook.rs)
 cooker-core = { path = "../cooker-core" }
+# instancing report (examples/instance_report): reads per-item meshlet counts
+# back out of the cooked file
+cad-format = { path = "../cad-format" }
+meshopt = { path = "../meshopt" }
+bytemuck.workspace = true
+serde_json.workspace = true

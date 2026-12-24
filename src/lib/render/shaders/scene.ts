@@ -130,7 +130,7 @@ const RENDER_COMMON = /* wgsl */ `struct ItemState {
 @group(0) @binding(3) var<storage, read> item_states: array<ItemState>;
 // optional authored normals: one u32 per GLOBAL vertex (2x snorm16 octahedral,
 // see cook.ts); bound to a 1-word dummy when the model has none
-// (model_uni.info.z = 0)
+// (model_uni.info.z bit 0 = 0)
 @group(0) @binding(7) var<storage, read> vertex_normals: array<u32>;
 
 fn oct_decode(e: vec2f) -> vec3f {
@@ -145,6 +145,7 @@ fn oct_decode(e: vec2f) -> vec3f {
 // selection transform active; global = the live gizmo-drag group matrix,
 // applied on top of committed transforms to SELECTED items only (native
 // mesh.slang model_global — whole-selection drag with one UBO write).
+// info.z: bit 0 = has authored normals, the rest = number of colour groups.
 struct ModelUni {
   info: vec4u,
   global: mat4x4f,
@@ -165,6 +166,19 @@ fn apply_item_transform(p: vec3f, tid: u32, live: bool) -> vec3f {
     q = (model_uni.global * vec4f(q, 1.0)).xyz;
   }
   return q;
+}
+
+// Rotation of a meshlet drawn from a shared shape (pack.ts ColorTable): such a
+// meshlet has a colour entry past the model's own colour groups, and its unit
+// quaternion is the entry after that. Everything else is already in world space.
+fn placed_rotation(cg: u32) -> vec4f {
+  if (cg < (model_uni.info.z >> 1u)) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  return cg_colors[cg + 1u];
+}
+fn rotate_placed(q: vec4f, v: vec3f) -> vec3f {
+  if (all(q.xyz == vec3f(0.0))) { return v; } // keeps unrotated geometry exact
+  let t = 2.0 * cross(q.xyz, v);
+  return v + q.w * t + cross(q.xyz, t);
 }
 
 // Midpoint of the cooked u16 position range: aabb_min + Q_MID * aabb_scale is
@@ -331,7 +345,7 @@ fn fs(in: VsOut) -> FsOut {
   //   import option), 4 = item edges OFF for this item (item state), 16 = the
   //   surface carries colour (sketch fill / coloured ink); 128 is stamped later
   //   by the helper overlays (lineWgsl / markerWgsl)
-  let gtag = select(0u, 1u, model_uni.info.z == 1u) | select(0u, 2u, model_uni.info.w == 1u) | in.edge_bits | has_chroma;
+  let gtag = select(0u, 1u, (model_uni.info.z & 1u) != 0u) | select(0u, 2u, model_uni.info.w == 1u) | in.edge_bits | has_chroma;
   o.normal = vec4f(n * 0.5 + 0.5, f32(gtag) / 255.0);
   o.id = vec4f(
     f32(in.id & 255u), f32((in.id >> 8u) & 255u),
@@ -395,7 +409,7 @@ ${
   quantized
     ? `struct MeshletInfo {
   aabb_min: vec3f,
-  cg: u32,   // color-group index (color lookup)
+  cg: u32,   // colour entry in cg_colors (color lookup)
   aabb_scale: vec3f,
   item: u32, // globally unique draw-range item id (edge pass)
 };`
@@ -453,9 +467,15 @@ fn vs(
   // lands in small-number space and keeps micron precision however far the
   // model sits from the true origin. Transformed items must go through their
   // absolute-space matrix, so they rebase after (as precise as before).
-${quantized ? '  var world = (info.aabb_min - frame.origin.xyz) + vec3f(pos.xyz) * info.aabb_scale;' : '  var world = pos - frame.origin.xyz;'}
+${
+  quantized
+    ? `  let rot = placed_rotation(info.cg);
+  let local = rotate_placed(rot, vec3f(pos.xyz) * info.aabb_scale);
+  var world = (info.aabb_min - frame.origin.xyz) + local;`
+    : '  var world = pos - frame.origin.xyz;'
+}
   if (tid != 0u || live) {
-${quantized ? '    let abs_world = info.aabb_min + vec3f(pos.xyz) * info.aabb_scale;' : '    let abs_world = pos;'}
+${quantized ? '    let abs_world = info.aabb_min + local;' : '    let abs_world = pos;'}
     world = apply_item_transform(abs_world, tid, live) - frame.origin.xyz;
   }
   // the facing split's reference point, only when that pass asks for it
@@ -463,9 +483,10 @@ ${quantized ? '    let abs_world = info.aabb_min + vec3f(pos.xyz) * info.aabb_sc
   if (split) {
 ${
   quantized
-    ? `    o.centre = (info.aabb_min - frame.origin.xyz) + vec3f(Q_MID) * info.aabb_scale;
+    ? `    let mid = rotate_placed(rot, vec3f(Q_MID) * info.aabb_scale);
+    o.centre = (info.aabb_min - frame.origin.xyz) + mid;
     if (tid != 0u || live) {
-      o.centre = apply_item_transform(info.aabb_min + vec3f(Q_MID) * info.aabb_scale, tid, live) - frame.origin.xyz;
+      o.centre = apply_item_transform(info.aabb_min + mid, tid, live) - frame.origin.xyz;
     }`
     : '    o.centre = world;'
 }
@@ -473,8 +494,8 @@ ${
   // authored normal (generic GLB import); vid = index value + baseVertex =
   // the global vertex index the normal stream is laid out by
   o.normal = vec3f(0.0);
-  if (model_uni.info.z == 1u) {
-    var nrm = oct_decode(unpack2x16snorm(vertex_normals[vid]));
+  if ((model_uni.info.z & 1u) != 0u) {
+    var nrm = oct_decode(unpack2x16snorm(vertex_normals[vid]));${quantized ? '\n    nrm = rotate_placed(rot, nrm);' : ''}
     if (tid != 0u) { nrm = (transforms[tid] * vec4f(nrm, 0.0)).xyz; }
     if (live) { nrm = (model_uni.global * vec4f(nrm, 0.0)).xyz; }
     o.normal = nrm; // renormalized in the FS after interpolation
@@ -591,22 +612,26 @@ fn vs(
   // rebase before dequantizing — see the MDI path for why
   let tid = item_states[info.item].tidx;
   let live = model_uni.info.y == 1u && (item_states[info.item].flags & 4u) != 0u;
-  var world = (info.aabb_min - frame.origin.xyz) + q * info.aabb_scale;
+  let rot = placed_rotation(info.cg);
+  let local = rotate_placed(rot, q * info.aabb_scale);
+  var world = (info.aabb_min - frame.origin.xyz) + local;
   if (tid != 0u || live) {
-    world = apply_item_transform(info.aabb_min + q * info.aabb_scale, tid, live) - frame.origin.xyz;
+    world = apply_item_transform(info.aabb_min + local, tid, live) - frame.origin.xyz;
   }
   // the facing split's reference point, only when that pass asks for it
   o.centre = vec3f(0.0);
   if (split) {
-    o.centre = (info.aabb_min - frame.origin.xyz) + vec3f(Q_MID) * info.aabb_scale;
+    let mid = rotate_placed(rot, vec3f(Q_MID) * info.aabb_scale);
+    o.centre = (info.aabb_min - frame.origin.xyz) + mid;
     if (tid != 0u || live) {
-      o.centre = apply_item_transform(info.aabb_min + vec3f(Q_MID) * info.aabb_scale, tid, live) - frame.origin.xyz;
+      o.centre = apply_item_transform(info.aabb_min + mid, tid, live) - frame.origin.xyz;
     }
   }
   // authored normal (generic GLB import): same global vertex index as qverts
   o.normal = vec3f(0.0);
-  if (model_uni.info.z == 1u) {
+  if ((model_uni.info.z & 1u) != 0u) {
     var nrm = oct_decode(unpack2x16snorm(vertex_normals[m.base_vertex + micro]));
+    nrm = rotate_placed(rot, nrm);
     if (tid != 0u) { nrm = (transforms[tid] * vec4f(nrm, 0.0)).xyz; }
     if (live) { nrm = (model_uni.global * vec4f(nrm, 0.0)).xyz; }
     o.normal = nrm; // renormalized in the FS after interpolation

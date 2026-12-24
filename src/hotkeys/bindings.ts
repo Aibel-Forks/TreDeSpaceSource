@@ -2568,6 +2568,14 @@ export const HOTKEYS: HotkeyDef[] = [
     run: () => assetsActions.setRvmOptions({ alignElements: !assetsState.get().rvm.alignElements }),
   },
   {
+    id: 'assets.rvm.shareRepeats',
+    category: 'Home',
+    label: 'RVM import: share repeated parts',
+    defaultKeys: 'ALT 1009',
+    description: 'Toggle: store the triangles of identical items once (experimental)',
+    run: () => assetsActions.setRvmOptions({ shareRepeats: !assetsState.get().rvm.shareRepeats }),
+  },
+  {
     id: 'assets.ifc.pick',
     category: 'Home',
     label: 'IFC import: pick file',

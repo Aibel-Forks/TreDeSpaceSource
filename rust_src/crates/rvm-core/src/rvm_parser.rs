@@ -13,9 +13,10 @@ use std::collections::{HashMap, HashSet};
 use crate::color_store::ColorStore;
 use crate::convert::{ConvertOptions, ConvertReport, Progress};
 use crate::geometry::*;
-use crate::glb_writer::{Cleanup, GlbWriter};
+use crate::glb_writer::{Cleanup, GlbWriter, ItemPlacement};
 use crate::instancing::shape_key;
 use crate::io::{InputHandle, OutputSink};
+use crate::item_match::{ItemMatcher, ItemPart};
 use crate::json_writer::{base_json, site_json};
 use crate::linalg::{BBox3f, Mat3x4f, Vec3f, transform_bbox};
 use crate::status_writer::status_json;
@@ -98,7 +99,8 @@ pub struct HeaderBlock {
 /// `shape_key` once in local space and reference it from one node per occurrence.
 /// Only the modes that read them keep them: `shape` is `None` and `shape_key` 0 in
 /// merged/standard mode (a facet group's polygons would otherwise stay alive until
-/// the site is written, and keying it hashes every vertex).
+/// the site is written, and keying it hashes every vertex). An [`ItemHook`] does see
+/// the shapes in every mode; they are dropped as soon as it returns.
 #[derive(Debug, Clone)]
 pub struct NodePrim {
     pub opacity: u8,
@@ -224,12 +226,59 @@ pub struct RvmParser {
     errors: Vec<String>,
     color_overrides: Vec<(u32, u32)>,
     cook: Option<CookHook>,
+    item_hook: Option<ItemHook>,
+    /// Set when the cook should be told which items are copies of each other.
+    repeats: Option<Repeats>,
+}
+
+/// Control points of two copies may differ by this much, in metres.
+const REPEAT_TOLERANCE_M: f64 = 0.001;
+
+/// The copies found so far in the current output file. Files are loaded and
+/// unloaded one by one, so a shape is never shared between them.
+struct Repeats {
+    matcher: ItemMatcher,
+    placements: Vec<ItemPlacement>,
+}
+
+impl Repeats {
+    fn new() -> Self {
+        Repeats {
+            matcher: ItemMatcher::new(REPEAT_TOLERANCE_M),
+            placements: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, item: &MetaNode) {
+        let parts: Option<Vec<ItemPart>> = item
+            .primitives
+            .iter()
+            .map(|p| {
+                Some(ItemPart {
+                    shape: p.shape.as_ref()?,
+                    transform: &p.world_transform,
+                })
+            })
+            .collect();
+        let Some(found) = parts.and_then(|parts| self.matcher.place(&parts)) else {
+            return;
+        };
+        self.placements.push(ItemPlacement {
+            id: item.id,
+            shape: found.shape,
+            placement: found.placement,
+        });
+    }
 }
 
 /// Cook hook: turns one merged export (in memory, no GLB) plus its output base
 /// name into the bytes to write. Set it and merged mode emits `.tdp` instead of
 /// `.glb` — see [`crate::convert::convert_cooked`].
 pub type CookHook = Box<dyn Fn(crate::glb_writer::MergedData, &str) -> Result<Vec<u8>, String>>;
+
+/// Item hook: sees every item with geometry as it is stored, its primitives'
+/// source shapes included — see [`crate::convert::convert_cooked_observed`].
+pub type ItemHook = Box<dyn FnMut(&MetaNode)>;
 
 impl RvmParser {
     pub fn new(opts: &ConvertOptions) -> Self {
@@ -272,6 +321,8 @@ impl RvmParser {
             filemeta: Vec::new(),
             errors: Vec::new(),
             cook: None,
+            item_hook: None,
+            repeats: (opts.share_repeats && opts.mode == OutputMode::Merged).then(Repeats::new),
             color_overrides: Vec::new(),
         }
     }
@@ -292,6 +343,12 @@ impl RvmParser {
     /// handed to `hook` in memory, so no GLB is ever built or serialised.
     pub fn set_cook_hook(&mut self, hook: CookHook) {
         self.cook = Some(hook);
+    }
+
+    /// Show every item to `hook` before it is baked. The source shapes it needs
+    /// are kept only until the hook has seen them.
+    pub fn set_item_hook(&mut self, hook: ItemHook) {
+        self.item_hook = Some(hook);
     }
 
     /// Drive a full conversion: read from `input`, emit one GLB per site/level plus the
@@ -653,8 +710,8 @@ impl RvmParser {
         // Pass empty slices – connection-based cap removal is skipped (no connection data in stream)
         if let Some(tri) = tessellator.geometry(&geo, &[], &[]) {
             if tri.vertices_n > 0 && !self.dry_run {
-                let keeps_shape =
-                    matches!(self.mode, OutputMode::Instanced | OutputMode::GpuInstanced);
+                let keys_shape = self.instances_shapes();
+                let keeps_shape = keys_shape || self.item_hook.is_some() || self.repeats.is_some();
                 let prim = NodePrim {
                     opacity: prim_opacity,
                     geo_type,
@@ -663,7 +720,7 @@ impl RvmParser {
                     vertices_n: tri.vertices_n,
                     triangles_n: tri.triangles_n,
                     world_transform: m_3x4,
-                    shape_key: if keeps_shape {
+                    shape_key: if keys_shape {
                         shape_key(&geo.shape, self.tolerance)
                     } else {
                         0
@@ -958,23 +1015,47 @@ impl RvmParser {
             } else {
                 format!("{}{}", node.name, suffix)
             };
-            self.nodes.insert(
+            let mut item = MetaNode {
                 id,
-                MetaNode {
-                    id,
-                    parent_id: node.parent_id,
-                    name,
-                    material_id: node.material_id,
-                    color_with_alpha: color,
-                    opacity: node.opacity,
-                    primitives: prims,
-                    ..MetaNode::default()
-                },
-            );
+                parent_id: node.parent_id,
+                name,
+                material_id: node.material_id,
+                color_with_alpha: color,
+                opacity: node.opacity,
+                primitives: prims,
+                ..MetaNode::default()
+            };
+            self.show_item(&mut item);
+            self.nodes.insert(id, item);
         }
     }
 
+    /// Hand an item to the item hook and the copy search, then drop the source
+    /// shapes that were kept for them alone.
+    fn show_item(&mut self, item: &mut MetaNode) {
+        if let Some(hook) = self.item_hook.as_mut() {
+            hook(item);
+        }
+        if let Some(repeats) = self.repeats.as_mut() {
+            repeats.add(item);
+        }
+        if !self.instances_shapes() {
+            for prim in &mut item.primitives {
+                prim.shape = None;
+            }
+        }
+    }
+
+    /// Whether the output mode itself reads the source shapes.
+    fn instances_shapes(&self) -> bool {
+        matches!(self.mode, OutputMode::Instanced | OutputMode::GpuInstanced)
+    }
+
     fn flush_root(&mut self, sink: &mut dyn OutputSink, progress: &mut dyn FnMut(&Progress)) {
+        let placements = match self.repeats.as_mut() {
+            Some(repeats) => std::mem::replace(repeats, Repeats::new()).placements,
+            None => Vec::new(),
+        };
         if self.dry_run {
             self.nodes.clear();
             self.site_colors.clear();
@@ -1035,7 +1116,7 @@ impl RvmParser {
             // no GLB is assembled. Any other mode ignores the hook (only the
             // merged shape carries the draw ranges the cooker needs).
             OutputMode::Merged if self.cook.is_some() => {
-                let merged = GlbWriter::build_merged(
+                let mut merged = GlbWriter::build_merged(
                     &mut self.nodes,
                     &colors,
                     self.remove_empty,
@@ -1044,6 +1125,7 @@ impl RvmParser {
                     self.meshopt_threshold,
                     self.meshopt_target_error,
                 );
+                merged.placements = placements;
                 let bbox = merged.bbox.clone();
                 // Everything the cook needs is in `merged` now (the build drained the
                 // primitives and moved the names out); free the rest before it runs.

@@ -18,6 +18,7 @@ import {
 import type { CookerApi } from '../../lib/cooker/cookerWorker';
 import { copyProgressLabel, throttledProgress } from '../../lib/copyProgress';
 import type { Ifc2GlbApi } from '../../lib/ifc2glb/ifc2glbWorker';
+import { cookedHeaderSize } from '../../lib/model/format';
 import type { NwdOutput } from '../../lib/nwd2tdp/nwd2tdpWorker';
 import { runNwdShards } from '../../lib/nwd2tdp/runNwdShards';
 import { mergeGroupedStrings, mergeKeyed } from '../../lib/opfs/keyedMerge';
@@ -1259,10 +1260,11 @@ export const assetsActions = {
               edges = src.stdOptions?.edges ?? stdDefaults.edges;
             }
           } else {
-            // .tdp: must really be a cooked file (CADM v7–v9)
+            // .tdp: must really be a cooked file of a version the viewer reads
             const dv = new DataView(bytes);
             const ver = bytes.byteLength >= 216 ? dv.getUint32(4, true) : 0;
-            if (dv.getUint32(0, true) !== 0x4d444143 || ver < 7 || ver > 9) {
+            const headerSize = cookedHeaderSize(ver);
+            if (headerSize === null || dv.getUint32(0, true) !== 0x4d444143) {
               throw new Error('not a cooked TreDeSpace (.tdp) file — skipped');
             }
             const f = (o: number) => dv.getFloat32(o, true);
@@ -1272,8 +1274,6 @@ export const assetsActions = {
             };
             // normal streams live per color group: any non-zero normOff (h+72)
             const cgCount = dv.getUint32(8, true);
-            // v8 adds dense bounds (+24), v9 the cell-table pointer (+16)
-            const headerSize = ver >= 9 ? 256 : ver >= 8 ? 240 : 216;
             for (let cg = 0; cg < cgCount && !hasNormals; cg++) {
               if (dv.getBigUint64(headerSize + cg * 128 + 72, true) !== 0n) {
                 hasNormals = true;

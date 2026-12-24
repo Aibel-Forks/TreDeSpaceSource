@@ -11,6 +11,7 @@ import {
   type PackedModel,
   packModel,
   packModelMixed,
+  sharedShapeCosts,
 } from '../model/pack';
 import { opfsFileFromRoot } from '../opfs/opfsSyncWrite';
 import { clipCulledSphere } from '../render/clipCull';
@@ -341,7 +342,10 @@ export const modelsApi = {
 
     // estimated full-detail GPU bytes per item — the same terms the renderer
     // allocates, normal stream included when the pack will carry one
-    const estBytes = estimateItemFullBytes(full, hasAuthoredNormals(full, coarse), sizing);
+    const withNormals = hasAuthoredNormals(full, coarse);
+    const estBytes = estimateItemFullBytes(full, withNormals, sizing);
+    const shapeCosts = sharedShapeCosts(full, withNormals, sizing);
+    const shapePaid = new Uint8Array(shapeCosts?.bytes.length ?? 0);
 
     // nearest-first over the WORLD-space item boxes (clamped AABB distance),
     // in-frustum items strictly before out-of-view ones — full detail lands
@@ -386,12 +390,18 @@ export const modelsApi = {
       ) {
         continue;
       }
-      if (acc + estBytes[i] > targetBytes) {
+      // the first item with a shared shape pays for its triangles
+      const shape = shapeCosts ? shapeCosts.shapeOf[i] : -1;
+      const cost = estBytes[i] + (shapeCosts && shape >= 0 && !shapePaid[shape] ? shapeCosts.bytes[shape] : 0);
+      if (acc + cost > targetBytes) {
         fullBudgetLimited = true; // an in-view item wanted detail but the budget ran out
         continue; // one oversized item must not block the smaller ones behind it
       }
       useFull[i] = 1;
-      acc += estBytes[i];
+      acc += cost;
+      if (shape >= 0) {
+        shapePaid[shape] = 1;
+      }
     }
 
     const { itemBounds: mixedBounds, ...packed } = packModelMixed(full, coarse, useFull);

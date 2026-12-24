@@ -19,6 +19,7 @@
 
 import { projectToScreen } from '../math/project';
 import type { PackedModel } from '../model/pack';
+import { rotateByQuaternion, rotationOffset } from '../model/placement';
 import { SLOT_FLOATS, TRANSFORM_POOL } from '../modeldb/transformPoolLayout';
 import { FRAME_SIZE, FRAME_SLOT, TINT_SUPPRESS_CODE, type TintSuppress } from './frameLayout';
 
@@ -53,10 +54,11 @@ export type ItemStateUpdate = { model: number; states: Uint32Array; transparent:
 
 /** Any colour group with baked alpha below 1 — the model's initial
  *  `transparent` before its first state update (a fresh model has no
- *  overrides, so this is the whole answer until one arrives). */
-function hasBakedAlpha(cgColors: Float32Array): boolean {
-  for (let i = 3; i < cgColors.length; i += 4) {
-    if (cgColors[i] < 1) {
+ *  overrides, so this is the whole answer until one arrives). Only the groups'
+ *  own entries count: rotations of placed items follow them in the table. */
+function hasBakedAlpha(packed: Pick<PackedModel, 'cgColors' | 'cgCount'>): boolean {
+  for (let cg = 0; cg < packed.cgCount; cg++) {
+    if (packed.cgColors[cg * 4 + 3] < 1) {
       return true;
     }
   }
@@ -1360,6 +1362,7 @@ export class Renderer {
         sbuf(7, 'uniform'),
         sbuf(8, 'uniform'),
         sbuf(9, 'uniform'), // ClipData: a clipped-away hit does not count
+        sbuf(10, 'read-only-storage'), // rotations of placed items
       ],
     });
     const snapLayout = dev.createPipelineLayout({ bindGroupLayouts: [this.snapBGL] });
@@ -1800,10 +1803,16 @@ export class Renderer {
     });
     // ModelUni: info vec4u {item_base, live_active, 0, 0} + live mat4
     // (the live gizmo-drag group matrix; see setSelectionTransform)
-    // ModelUni info.z = has authored normals (shader picks stream vs flat);
+    // ModelUni info.z = bit 0: has authored normals (shader picks stream vs
+    // flat), rest: colour-group count (colour entries past it are placed items);
     // info.w = edge lines OFF for this model (asset import option)
     const modelUniInit = new ArrayBuffer(80);
-    new Uint32Array(modelUniInit, 0, 4).set([itemBase, 0, packed.normalsQ ? 1 : 0, opts.edges === false ? 1 : 0]);
+    new Uint32Array(modelUniInit, 0, 4).set([
+      itemBase,
+      0,
+      (packed.cgCount << 1) | (packed.normalsQ ? 1 : 0),
+      opts.edges === false ? 1 : 0,
+    ]);
     new Float32Array(modelUniInit, 16, 16).set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
     const modelUniBuf = mkBuf(modelUniInit, GPUBufferUsage.UNIFORM);
     // authored normals (oct u32/vertex) — 1-word dummy keeps the layout bound
@@ -1847,7 +1856,7 @@ export class Renderer {
       modelUniBuf,
       itemBase,
       itemCount: packed.itemCount,
-      transparent: hasBakedAlpha(cgColors),
+      transparent: hasBakedAlpha(packed),
       path,
       recordBuf1: createListBuffer(dev, meshletCount, entry),
       recordBuf2: createListBuffer(dev, meshletCount, entry),
@@ -2704,7 +2713,13 @@ export class Renderer {
     const sc = [infoF[mi * 8 + 4], infoF[mi * 8 + 5], infoF[mi * 8 + 6]];
     const li = [0, 1, 2].map((c) => idx[firstIndex + tri * 3 + c]);
     const q = li.map((l) => [pos[(baseVertex + l) * 4], pos[(baseVertex + l) * 4 + 1], pos[(baseVertex + l) * 4 + 2]]);
-    const p = q.map((v) => [min[0] + v[0] * sc[0], min[1] + v[1] * sc[1], min[2] + v[2] * sc[2]]);
+    const rot = rotationOffset(infoU[mi * 8 + 3], cull[mi * 9 + 7]);
+    const colors = new Float32Array(g.cgColors);
+    const p = q.map((v) => {
+      const d = [v[0] * sc[0], v[1] * sc[1], v[2] * sc[2]];
+      const r = rot < 0 ? d : rotateByQuaternion(colors, rot, d[0], d[1], d[2]);
+      return [min[0] + r[0], min[1] + r[1], min[2] + r[2]];
+    });
     this.trace(
       () =>
         `${tag} cpu read: meshlets=${g.meshletCount} mi=${mi} item=${infoU[mi * 8 + 7]} index_count=${indexCount} ` +
@@ -2759,6 +2774,7 @@ export class Renderer {
             { binding: 7, resource: { buffer: this.snapParamsBuf } },
             { binding: 8, resource: { buffer: m.modelUniBuf } },
             { binding: 9, resource: { buffer: this.clipBuf } },
+            { binding: 10, resource: { buffer: m.cgColorBuf } },
           ],
         });
         pass.setBindGroup(0, m.snapBind);

@@ -102,5 +102,6 @@ pub fn model_from_flat(
     Ok(MergedModel {
         nodes: out,
         hierarchy,
+        placements: Vec::new(),
     })
 }

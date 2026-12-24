@@ -9,6 +9,7 @@ pub mod geometry;
 pub mod glb_writer;
 pub mod instancing;
 pub mod io;
+pub mod item_match;
 pub mod json_writer;
 pub mod linalg;
 pub mod rvm_parser;
@@ -16,7 +17,9 @@ pub mod status_writer;
 pub mod tessellator;
 pub mod triangulation_factory;
 
-pub use convert::{convert, convert_cooked, ConvertOptions, ConvertReport, Progress};
+pub use convert::{
+    convert, convert_cooked, convert_cooked_observed, ConvertOptions, ConvertReport, Progress,
+};
 pub use io::{InputHandle, MemSink, OutputHandle, OutputSink};
-pub use glb_writer::{MergedData, MergedNodeData};
-pub use rvm_parser::{CookHook, OutputMode, RvmParser};
+pub use glb_writer::{ItemPlacement, MergedData, MergedNodeData};
+pub use rvm_parser::{CookHook, ItemHook, OutputMode, RvmParser};

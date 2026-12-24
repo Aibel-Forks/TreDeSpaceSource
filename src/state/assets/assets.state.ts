@@ -143,6 +143,8 @@ export interface RvmImportOptions {
   lineWidth: number;
   /** Round circle tessellation to multiples of 4 (better flat shading). */
   alignElements: boolean;
+  /** Store the triangles of repeated items once (CADM v10, experimental). */
+  shareRepeats: boolean;
 }
 
 export interface IfcImportOptions {
@@ -235,7 +237,7 @@ export const assetsState = createStore<AssetsState>({
   treeExpandSignal: 0,
   selected: {},
   extraFolders: {},
-  rvm: { level: 0, tolerance: 0.01, includeLines: false, lineWidth: 0.005, alignElements: false },
+  rvm: { level: 0, tolerance: 0.01, includeLines: false, lineWidth: 0.005, alignElements: false, shareRepeats: false },
   ifc: { split: 'none', quality: 'medium', spaces: 'skip', openings: 'skip', recenter: false },
   step: { deflectionMm: 1.0, maxAngleDeg: 25.0, cleanup: true, workers: stepWorkerDefault() },
   nwd: {

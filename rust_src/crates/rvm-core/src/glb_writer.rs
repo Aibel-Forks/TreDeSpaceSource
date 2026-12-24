@@ -130,6 +130,19 @@ pub struct MergedData {
     /// `(id, name, parent_id)`; `parent_id == 0` marks a root.
     pub hierarchy: Vec<(u32, String, u32)>,
     pub bbox: BBox3,
+    /// Which items are copies of each other; empty unless
+    /// [`crate::ConvertOptions::share_repeats`] is on. Unlike the positions,
+    /// these are in the RVM's own Z-up world space.
+    pub placements: Vec<ItemPlacement>,
+}
+
+/// Item `id` is shape `shape` moved by `placement`. Items with the same `shape`
+/// are copies; the numbers only mean something within one [`MergedData`].
+#[derive(Clone, Copy, Debug)]
+pub struct ItemPlacement {
+    pub id: u32,
+    pub shape: u32,
+    pub placement: crate::item_match::Placement,
 }
 
 pub struct GlbWriter;
@@ -190,6 +203,7 @@ impl GlbWriter {
             nodes: Vec::new(),
             hierarchy: Vec::new(),
             bbox,
+            placements: Vec::new(),
         })
     }
 
@@ -579,6 +593,7 @@ impl GlbWriter {
                 nodes: merged_nodes,
                 hierarchy,
                 bbox: global_bbox.clone(),
+                placements: Vec::new(),
             };
             return (Vec::new(), global_bbox, Some(merged));
         }

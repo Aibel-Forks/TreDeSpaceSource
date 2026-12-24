@@ -6,6 +6,32 @@ version at release time. See CLAUDE.md for the rule.
 
 Entries from before the stable pilot (0.26.1) have been removed.
 
+- **2026.12.24** (>0.26.22):
+  RVM import option "Share repeated parts" (experimental, off by default;
+  hotkey ALT 1009): items that are copies of each other keep one set of
+  triangles between them, plus a position and rotation each. Every item is still
+  its own item: selection, hiding, colours, tree, moving, snapping and export
+  work as before. Such a file is CADM v10; v7–v9 files still load, and with the
+  option off an import writes the same bytes as before. An item is only shared
+  when its triangles match the shape within 2 mm corner by corner, otherwise it
+  keeps its own. On the Huldra samples (22,605 items) 83 % of the items are
+  shared, which takes the vertex and index memory from 8.6 to 4.4 MB and the
+  files from 8.3 to 6.1 MB. Triangles and meshlets stay the same, so this saves
+  memory, not frame time. Older viewer versions cannot open v10 files. See
+  DESIGN.md › "Item-level instancing". All wasm modules with the cooker in them
+  were rebuilt.
+
+  Instancing report for RVM (developer tool, imports are unchanged): a native
+  command that runs the app's own import on one or more RVM files and prints how
+  much GPU memory sharing repeated whole items would save — per zone and across
+  zones, with and without facet groups, with the reasons items stay baked and
+  the shapes that save most. It is the measurement to take on a large project
+  before relying on item-level instancing (DESIGN.md › "Item-level
+  instancing"). Repeats are found from the RVM parameters before tessellation, by
+  fitting a rotation and checking every defining point against a tolerance.
+  The RVM importer gained the hook it listens on. The wasm modules whose
+  recorded sources include the RVM crate were rebuilt.
+
 - **2026.12.20** (>0.26.22):
   Import speed and memory, same output: every change below cooks byte-identical
   `.tdp` files (checked against the previous binaries on every sample). One

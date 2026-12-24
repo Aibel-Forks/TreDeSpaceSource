@@ -56,6 +56,10 @@ export class Options {
     meshopt_threshold: number;
     mode: number;
     remove_empty: boolean;
+    /**
+     * Store the triangles of repeated items once (`.tdp` output only).
+     */
+    share_repeats: boolean;
     tolerance: number;
 }
 
@@ -105,6 +109,7 @@ export interface InitOutput {
     readonly __wbg_get_options_meshopt_threshold: (a: number) => number;
     readonly __wbg_get_options_mode: (a: number) => number;
     readonly __wbg_get_options_remove_empty: (a: number) => number;
+    readonly __wbg_get_options_share_repeats: (a: number) => number;
     readonly __wbg_get_options_tolerance: (a: number) => number;
     readonly __wbg_options_free: (a: number, b: number) => void;
     readonly __wbg_set_options_align_segments: (a: number, b: number) => void;
@@ -120,6 +125,7 @@ export interface InitOutput {
     readonly __wbg_set_options_meshopt_threshold: (a: number, b: number) => void;
     readonly __wbg_set_options_mode: (a: number, b: number) => void;
     readonly __wbg_set_options_remove_empty: (a: number, b: number) => void;
+    readonly __wbg_set_options_share_repeats: (a: number, b: number) => void;
     readonly __wbg_set_options_tolerance: (a: number, b: number) => void;
     readonly convert_in_ram: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
     readonly convert_streaming: (a: any, b: number, c: number, d: number) => [number, number, number, number];

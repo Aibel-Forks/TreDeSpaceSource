@@ -359,7 +359,11 @@ pub fn to_cooker_model(merged: nwd_core::glb::MergedData) -> cooker_core::Merged
             parent_id,
         })
         .collect();
-    cooker_core::MergedModel { nodes, hierarchy }
+    cooker_core::MergedModel {
+        nodes,
+        hierarchy,
+        placements: Vec::new(),
+    }
 }
 
 /// A merged model → cooked `.tdp` (and the coarse variant the VRAM budget
