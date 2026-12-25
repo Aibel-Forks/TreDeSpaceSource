@@ -212,7 +212,8 @@ pub fn convert(ifc_bytes: &[u8], opts: &ConvertOptions) -> Result<ConvertOutput,
 }
 
 /// Cook hook: turns one merged export (in memory, no GLB) plus its output stem
-/// into the bytes to write. See [`convert_cooked`].
+/// into the bytes to write. The stem is the written file's own (`<stem>.tdp`), so
+/// a hook can name a companion file after it. See [`convert_cooked`].
 pub type CookHook<'a> = &'a dyn Fn(glb::MergedData, &str) -> Result<Vec<u8>, String>;
 
 /// Like [`convert`], but merged mode emits cooked `.tdp` files: `cook` receives
@@ -568,6 +569,7 @@ fn emit_files(
             .map(|m| (m.indices.len() / 3) as u32)
             .sum();
         let node_count = group_meshes.len() as u32;
+        let name = unique_name(used_names, &stem, cook.is_some());
         let bytes = match opts.mode {
             // Merged + cook hook: build the export in memory and cook it — no
             // GLB is assembled. Other modes ignore the hook (only the merged
@@ -575,14 +577,14 @@ fn emit_files(
             // consumes the meshes, so they are gone before the cooker runs.
             OutputMode::Merged if cook.is_some() => {
                 let merged = glb::build_merged(group_meshes, hierarchy)?;
-                (cook.unwrap())(merged, &stem)?
+                let stem = name.strip_suffix(".tdp").unwrap_or(&name);
+                (cook.unwrap())(merged, stem)?
             }
             OutputMode::Merged => glb::write_merged(&group_meshes, hierarchy)?,
             OutputMode::Standard | OutputMode::Instanced | OutputMode::GpuInstanced => {
                 glb::write_standard(&group_meshes, hierarchy)?
             }
         };
-        let name = unique_name(used_names, &stem, cook.is_some());
         metas.push(FileMeta {
             file_name: name.clone(),
             root_name: group.name.clone(),

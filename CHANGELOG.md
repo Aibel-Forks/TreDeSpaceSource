@@ -30,6 +30,18 @@ Entries from before the stable pilot (0.26.1) have been removed.
   the models are byte for byte the same, and its status file lists the `.tdp`
   names instead of GLB names.
 
+  The STEP and IFC command line tools can now write `.tdp` files too (`--tdp`,
+  with `--coarse` for the simplified variants), the same bytes as an import in
+  the app with the same settings. The STEP tool can also share repeated parts
+  (`--share-repeats`); IFC has no sharing yet, neither here nor in the app.
+  GLB output is unchanged.
+
+  Coarse files get the right name when a model is split: with two IFC storeys
+  of the same name, or RVM split below site level, the coarse file was named
+  without the suffix of its full file. The RVM tool could overwrite one coarse
+  file with another; the app made the coarse file again itself. The RVM and IFC
+  wasm modules were rebuilt for this, the others only for their build records.
+
 - **2026.12.24** (>0.26.22):
   "Share repeated parts" (experimental, off by default) now also for NWD
   (hotkey ALT 1794) and STEP (ALT 1143) imports. It works as for RVM: identical

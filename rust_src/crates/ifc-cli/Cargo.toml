@@ -3,7 +3,7 @@ name = "ifc-cli"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
-description = "Command-line IFC → GLB converter."
+description = "Command-line IFC → GLB / .tdp converter."
 
 [[bin]]
 name = "ifc"
@@ -11,5 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 ifc-core = { path = "../ifc-core" }
+# `--tdp`: the bridge to the cooker and its options, so the tool writes what
+# the app writes
+ifc-wasm = { path = "../ifc-wasm" }
 cli-threads = { path = "../cli-threads", features = ["rayon"] }
 clap = { version = "4", features = ["derive"] }

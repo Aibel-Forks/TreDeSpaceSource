@@ -1,8 +1,9 @@
-//! step2glb — tessellate STEP (ISO 10303-21) files and export binary glTF,
-//! with assembly-hierarchy dump. Companion in spirit to rvm_parser_glb.
+//! step2glb — tessellate STEP (ISO 10303-21) files and export binary glTF or
+//! cooked `.tdp`, with assembly-hierarchy dump. Companion in spirit to rvm_parser_glb.
 
 use step_core::io::{MemTemp, OutputHandle, TempHandle};
 use step_core::{glb, hierarchy, merge, model, step, styles, tessellate};
+use step_wasm::{coarsen_full, cook_full, to_cooker_model};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,13 +21,13 @@ use tessellate::TessStats;
 #[command(
     name = "step2glb",
     version,
-    about = "Tessellate STEP files to GLB and inspect assembly hierarchy"
+    about = "Tessellate STEP files to GLB or cooked .tdp and inspect assembly hierarchy"
 )]
 struct Args {
     /// Input .step / .stp file
     input: PathBuf,
 
-    /// Output .glb path (default: input with .glb extension)
+    /// Output path (default: input with .glb extension, .tdp with --tdp)
     #[arg(short, long)]
     output: Option<PathBuf>,
 
@@ -77,6 +78,22 @@ struct Args {
     /// that must stay under a memory ceiling, use the default hierarchical mode
     #[arg(long)]
     merged: bool,
+
+    /// Cook the model straight to `.tdp` (the viewer's format) instead of
+    /// writing a GLB. Implies --merged. Here --memory-threshold spills the
+    /// geometry as it is tessellated, but the cook still needs all of it in
+    /// RAM
+    #[arg(long)]
+    tdp: bool,
+
+    /// With --tdp: also write `<output>.coarse.tdp` (VRAM-budget variant)
+    #[arg(long, requires = "tdp")]
+    coarse: bool,
+
+    /// With --tdp: store the triangles of items that are copies of each other
+    /// once (the import option "Share repeated parts", experimental)
+    #[arg(long, requires = "tdp")]
+    share_repeats: bool,
 
     /// rvm-style position cleanup: weld vertices on a quantized grid,
     /// simplify with meshoptimizer and drop normals. Applies per unique mesh
@@ -193,8 +210,21 @@ enum UpAxis {
     Y,
 }
 
+impl Args {
+    /// The file to write: `--output`, or the input with the format's extension.
+    fn output_path(&self) -> PathBuf {
+        self.output.clone().unwrap_or_else(|| {
+            self.input
+                .with_extension(if self.tdp { "tdp" } else { "glb" })
+        })
+    }
+}
+
 fn main() {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // only the merged layout carries the draw ranges the cooker needs
+    args.merged |= args.tdp;
+    let args = args;
     tessellate::install_panic_guard();
     let t0 = Instant::now();
 
@@ -395,6 +425,13 @@ fn main() {
     // representation's unit so a metre-context part isn't mis-scaled, mirroring
     // the per-rep handling in the normal hierarchical path.
     if let Some(eid) = entity_filter {
+        if args.tdp {
+            eprintln!(
+                "error: --filter #{eid} isolates a single entity, which --tdp cannot write; \
+                 add --with-parent for its whole part, or drop --tdp for a GLB"
+            );
+            std::process::exit(2);
+        }
         if args.merged {
             eprintln!("note: --filter #{eid} isolates a single entity; --merged ignored");
         }
@@ -449,10 +486,7 @@ fn main() {
             builder.total_triangles()
         );
         report_unsupported(&stats);
-        let out_path = args
-            .output
-            .clone()
-            .unwrap_or_else(|| args.input.with_extension("glb"));
+        let out_path = args.output_path();
         let gen = format!("step2glb {}", env!("CARGO_PKG_VERSION"));
         finish_builder(&out_path, &builder, &gen, &mut *tmp, t0);
         return;
@@ -478,17 +512,16 @@ fn main() {
                 target_error: simplify_target_error(&args),
             }),
             simplify: simplify_only(&args),
-            share_repeats: false,
+            share_repeats: args.share_repeats,
         };
         let t1 = Instant::now();
-        let (merged, unique) = merge::build(
-            &cx,
-            &asm,
-            opts,
-            &mut stats,
-            &mut |_| {},
-            merge::MergeMode::InRam,
-        );
+        // the cook reads the geometry back from the spill, as the app does
+        let mut spill = args.tdp.then(|| geom_temp(mem_threshold, &args.input));
+        let mode = match &mut spill {
+            Some(tmp) => merge::MergeMode::Spill { tmp: &mut **tmp },
+            None => merge::MergeMode::InRam,
+        };
+        let (merged, unique) = merge::build(&cx, &asm, opts, &mut stats, &mut |_| {}, mode);
         if merged.bucket_count() == 0 {
             eprintln!("error: no tessellatable geometry found in this file");
             report_unsupported(&stats);
@@ -515,10 +548,14 @@ fn main() {
             merged.total_vertices(),
             merged.total_triangles()
         );
-        let out_path = args
-            .output
-            .clone()
-            .unwrap_or_else(|| args.input.with_extension("glb"));
+        let out_path = args.output_path();
+        if let Some(tmp) = spill {
+            if let Err(e) = write_tdp(&args, &out_path, merged, tmp, t0) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         let gen = format!("step2glb {}", env!("CARGO_PKG_VERSION"));
         stream_out(&out_path, &args.input, mem_threshold, t0, |out, tmp| {
             merged.write_stream(&gen, out, tmp)
@@ -824,9 +861,7 @@ fn main() {
     );
 
     // ------------------------------------------------------------- write GLB
-    let out_path = args
-        .output
-        .unwrap_or_else(|| args.input.with_extension("glb"));
+    let out_path = args.output_path();
     let gen = format!("step2glb {}", env!("CARGO_PKG_VERSION"));
     finish_builder(&out_path, &builder, &gen, &mut *geom_tmp, t0);
 }
@@ -899,6 +934,39 @@ fn stream_out(
         size as f64 / 1e6,
         t0.elapsed()
     );
+}
+
+/// Cook a merged model whose geometry lives in `tmp` and write the `.tdp`,
+/// with its coarse variant next to it when asked for.
+fn write_tdp(
+    args: &Args,
+    out_path: &std::path::Path,
+    merged: glb::MergedBuilder,
+    tmp: Box<dyn TempHandle>,
+    t0: Instant,
+) -> Result<(), String> {
+    let data = merged
+        .into_merged_spill(&*tmp)
+        .map_err(|e| format!("reading the geometry back: {e}"))?;
+    drop(tmp);
+    let save = |path: &std::path::Path, bytes: &[u8]| -> Result<(), String> {
+        std::fs::write(path, bytes).map_err(|e| format!("writing {}: {e}", path.display()))?;
+        eprintln!(
+            "wrote {} ({:.1} MB) in {:.2?} total",
+            path.display(),
+            bytes.len() as f64 / 1e6,
+            t0.elapsed()
+        );
+        Ok(())
+    };
+    let normals = args.normals && !args.cleanup_position;
+    let full = cook_full(to_cooker_model(data), normals, &mut |_, _| {})?;
+    save(out_path, &full)?;
+    if args.coarse {
+        let coarse = coarsen_full(&full, &mut |_, _| {})?;
+        save(&out_path.with_extension("coarse.tdp"), &coarse)?;
+    }
+    Ok(())
 }
 
 /// The temp handle the hierarchical builder spills geometry into during the
@@ -1074,10 +1142,7 @@ fn unit_label(scale_to_m: f64) -> &'static str {
 /// `file_unit_scale` is the detected file-unit→metre factor.
 fn print_settings(args: &Args, threads: usize, file_unit_scale: f64) {
     let onoff = |b: bool| if b { "on" } else { "off" };
-    let out = args
-        .output
-        .clone()
-        .unwrap_or_else(|| args.input.with_extension("glb"));
+    let out = args.output_path();
     let tree_only = args.tree && !args.stats;
     let unit = unit_label(file_unit_scale);
     let mm_per_unit = file_unit_scale * 1000.0;
@@ -1085,12 +1150,14 @@ fn print_settings(args: &Args, threads: usize, file_unit_scale: f64) {
     eprintln!("settings:");
     eprintln!("  input             {}", args.input.display());
     if tree_only {
-        eprintln!("  mode              tree (print hierarchy, no GLB written)");
+        eprintln!("  mode              tree (print hierarchy, no model written)");
     } else {
         eprintln!("  output            {}", out.display());
         eprintln!(
             "  mode              {}",
-            if args.merged {
+            if args.tdp {
+                "tdp (cooked for the viewer)"
+            } else if args.merged {
                 "merged (one node/mesh per color, baked to world space)"
             } else {
                 "hierarchical (per-part nodes)"
@@ -1187,7 +1254,7 @@ fn print_settings(args: &Args, threads: usize, file_unit_scale: f64) {
         eprintln!("  stats             on");
     }
     if args.tree && args.stats {
-        eprintln!("  tree              on (with --stats: prints tree and still writes GLB)");
+        eprintln!("  tree              on (with --stats: prints tree and still writes the model)");
     }
     if args.debug_print {
         eprintln!(

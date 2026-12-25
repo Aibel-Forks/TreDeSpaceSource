@@ -2347,9 +2347,12 @@ and draw work are those of the unshared file.
   from about 15 to 11 B per item, at the cost of exactness; not done.
 - **Command line**: `cargo run --release -p rvm-cli -- -i <file.rvm> -o <dir>/
   --tdp --coarse --share-repeats`, and `-p nwd-cli -- <file.nwd> -o <dir> --tdp
-  --coarse --share-repeats`. Both go through the bridge and cook options of the
-  wasm crates, which is why they depend on them. The STEP and IFC tools write
-  GLB only.
+  --coarse --share-repeats`. STEP: `-p step-cli -- <file.step> -o <file.tdp>
+  --tdp --coarse --share-repeats --cleanup-position` (position cleanup is on by
+  default in the app, off in the tool). IFC: `-p ifc-cli -- -i <file.ifc> -o
+  <dir> --tdp --coarse`, without sharing. All four go through the bridge and
+  cook options of the wasm crates, which is why they depend on them; `tests/tdp.rs`
+  of the STEP and IFC tools holds them to the app's bytes.
 
 ### Report
 

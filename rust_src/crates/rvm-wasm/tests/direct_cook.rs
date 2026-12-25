@@ -103,3 +103,40 @@ fn direct_cook_matches_glb_cook() {
     }
     eprintln!("{} site(s) cooked identically both ways", cooked_direct.len());
 }
+
+/// Split below the site level a file's name carries a hash of its parents; the
+/// cook hook names the coarse file, so it must be told that very name.
+#[test]
+fn the_cook_hook_gets_the_written_files_name() {
+    let Some(rvm) = sample() else {
+        eprintln!("Huldra sample missing — skipping");
+        return;
+    };
+    for level in [0, 1, 2] {
+        let mut sink = MemSink::new();
+        let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let names = told.clone();
+        convert_cooked(
+            Box::new(rvm.clone()),
+            &mut sink,
+            &ConvertOptions {
+                level,
+                ..Default::default()
+            },
+            &mut |_| {},
+            Box::new(move |_, stem| {
+                names.borrow_mut().push(format!("{stem}.tdp"));
+                Ok(vec![0])
+            }),
+        )
+        .unwrap();
+        let written: Vec<String> = sink
+            .into_files()
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| name.ends_with(".tdp"))
+            .collect();
+        assert!(!written.is_empty(), "level {level}");
+        assert_eq!(written, *told.borrow(), "level {level}");
+    }
+}

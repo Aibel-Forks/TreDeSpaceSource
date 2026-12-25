@@ -1,15 +1,18 @@
-//! `ifc2glb` — command-line IFC → GLB converter.
+//! `ifc2glb` — command-line IFC → GLB / `.tdp` converter.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use ifc_core::{ConvertOptions, Openings, OutputMode, Quality, Spaces, SplitTier, convert};
+use ifc_core::{
+    ConvertOptions, Openings, OutputMode, Quality, Spaces, SplitTier, convert, convert_cooked_owned,
+};
+use ifc_wasm::{cook_merged, to_cooker_model};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "ifc2glb",
-    about = "Convert IFC building models to GLB (binary glTF)."
+    about = "Convert IFC building models to GLB (binary glTF) or cooked .tdp."
 )]
 struct Args {
     /// IFC input file.
@@ -26,7 +29,16 @@ struct Args {
     #[arg(long, default_value = "merged")]
     mode: String,
 
-    /// Split into separate GLB files by spatial tier: `none`, `site`, `building`, `storey`.
+    /// Cook every output straight to `.tdp` (the viewer's format) instead of
+    /// writing its GLB. Merged mode only.
+    #[arg(long)]
+    tdp: bool,
+
+    /// With `--tdp`: also write `<name>.coarse.tdp` (VRAM-budget variant).
+    #[arg(long, requires = "tdp")]
+    coarse: bool,
+
+    /// Split into separate files by spatial tier: `none`, `site`, `building`, `storey`.
     #[arg(long, default_value = "none")]
     split: String,
 
@@ -76,6 +88,9 @@ fn main() -> ExitCode {
 
 fn run(args: &Args) -> Result<(), String> {
     let mode = OutputMode::parse(&args.mode).ok_or_else(|| format!("bad --mode: {}", args.mode))?;
+    if args.tdp && mode != OutputMode::Merged {
+        return Err("--tdp needs --mode merged".to_string());
+    }
     let split =
         SplitTier::parse(&args.split).ok_or_else(|| format!("bad --split: {}", args.split))?;
     let quality =
@@ -105,7 +120,17 @@ fn run(args: &Args) -> Result<(), String> {
         source_name,
     };
 
-    let out = convert(&bytes, &opts)?;
+    let out = if args.tdp {
+        convert_cooked_owned(bytes, &opts, &mut |_| {}, &|merged, stem| {
+            let (full, coarse) = cook_merged(to_cooker_model(merged), false, args.coarse)?;
+            if let Some(bytes) = coarse {
+                write_output(&args.output, &format!("{stem}.coarse.tdp"), &bytes)?;
+            }
+            Ok(full)
+        })?
+    } else {
+        convert(&bytes, &opts)?
+    };
     let r = &out.report;
     eprintln!(
         "parsed {}{}: {} meshes, {} triangles → {} file(s)",
@@ -124,12 +149,17 @@ fn run(args: &Args) -> Result<(), String> {
         return Ok(());
     }
 
-    std::fs::create_dir_all(&args.output)
-        .map_err(|e| format!("creating {}: {e}", args.output.display()))?;
     for f in &out.files {
-        let path = args.output.join(&f.name);
-        std::fs::write(&path, &f.bytes).map_err(|e| format!("writing {}: {e}", path.display()))?;
-        eprintln!("wrote {} ({} bytes)", path.display(), f.bytes.len());
+        write_output(&args.output, &f.name, &f.bytes)?;
     }
+    Ok(())
+}
+
+/// Write `<dir>/<name>`, creating the folder when it is missing.
+fn write_output(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    eprintln!("wrote {} ({} bytes)", path.display(), bytes.len());
     Ok(())
 }

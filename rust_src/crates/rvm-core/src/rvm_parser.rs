@@ -272,8 +272,9 @@ impl Repeats {
 }
 
 /// Cook hook: turns one merged export (in memory, no GLB) plus its output base
-/// name into the bytes to write. Set it and merged mode emits `.tdp` instead of
-/// `.glb` — see [`crate::convert::convert_cooked`].
+/// name into the bytes to write. The name is the written file's own
+/// (`<name>.tdp`), so a hook can name a companion file after it. Set it and
+/// merged mode emits `.tdp` instead of `.glb` — see [`crate::convert::convert_cooked`].
 pub type CookHook = Box<dyn Fn(crate::glb_writer::MergedData, &str) -> Result<Vec<u8>, String>>;
 
 /// Item hook: sees every item with geometry as it is stored, its primitives'
@@ -1149,7 +1150,7 @@ impl RvmParser {
                     (Vec::new(), bbox)
                 } else {
                     let cook = self.cook.as_ref().unwrap();
-                    match cook(merged, &sanitize_filename(&self.current_root_name)) {
+                    match cook(merged, &self.output_stem()) {
                         Ok(bytes) => (bytes, bbox),
                         Err(e) => {
                             self.errors.push(format!("cook failed: {e}"));
@@ -1172,27 +1173,13 @@ impl RvmParser {
         if !glb_bytes.is_empty() {
             let glb_md5 = format!("{:x}", md5::compute(&glb_bytes));
             let parent = self.current_root_parents.clone();
-            // Stable, deterministic hash of the parent path. Folded into the filename
-            // when split deeper than the site level so same-named roots under
-            // different parents stay distinct and stable across re-exports.
-            let parent_hash = if parent.is_empty() {
-                String::new()
-            } else {
-                let h = format!("{:x}", md5::compute(parent.join("/").as_bytes()));
-                h[..8].to_string()
-            };
-
-            let base = sanitize_filename(&self.current_root_name);
+            let parent_hash = self.parent_hash();
             let ext = if self.cook.is_some() && self.mode == OutputMode::Merged {
                 "tdp"
             } else {
                 "glb"
             };
-            let filename = if parent_hash.is_empty() {
-                format!("{}.{}", base, ext)
-            } else {
-                format!("{}_{}.{}", base, parent_hash, ext)
-            };
+            let filename = format!("{}.{ext}", self.output_stem());
 
             match sink.open(&filename) {
                 Ok(mut h) => {
@@ -1230,6 +1217,31 @@ impl RvmParser {
         self.current_root_name.clear();
     }
 
+    /// Stable, deterministic hash of the current root's parent path; empty at the
+    /// site level.
+    fn parent_hash(&self) -> String {
+        if self.current_root_parents.is_empty() {
+            return String::new();
+        }
+        let path = self.current_root_parents.join("/");
+        let mut hash = format!("{:x}", md5::compute(path.as_bytes()));
+        hash.truncate(8);
+        hash
+    }
+
+    /// The current root's file name without its extension. The parent hash is
+    /// folded in when split deeper than the site level, so same-named roots under
+    /// different parents stay distinct and stable across re-exports.
+    fn output_stem(&self) -> String {
+        let base = sanitize_filename(&self.current_root_name);
+        let hash = self.parent_hash();
+        if hash.is_empty() {
+            base
+        } else {
+            format!("{base}_{hash}")
+        }
+    }
+
     /// Write the current root's structure tree as `<site>.json` and record its metadata
     /// (file name, parent path, world bbox) for `base.json`. Mirrors `flush_root`'s file
     /// naming (parent-hash suffix when split below site level) so JSON and GLB exports
@@ -1238,18 +1250,8 @@ impl RvmParser {
         let json = site_json(&self.nodes);
 
         let parent = self.current_root_parents.clone();
-        let parent_hash = if parent.is_empty() {
-            String::new()
-        } else {
-            let h = format!("{:x}", md5::compute(parent.join("/").as_bytes()));
-            h[..8].to_string()
-        };
-        let base = sanitize_filename(&self.current_root_name);
-        let filename = if parent_hash.is_empty() {
-            format!("{}.json", base)
-        } else {
-            format!("{}_{}.json", base, parent_hash)
-        };
+        let parent_hash = self.parent_hash();
+        let filename = format!("{}.json", self.output_stem());
 
         match sink.open(&filename) {
             Ok(mut h) => {

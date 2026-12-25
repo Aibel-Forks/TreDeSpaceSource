@@ -618,6 +618,7 @@ dependencies = [
  "clap 4.6.6",
  "cli-threads",
  "ifc-core",
+ "ifc-wasm",
 ]
 
 [[package]]
@@ -1508,6 +1509,7 @@ dependencies = [
  "clap 4.6.6",
  "cli-threads",
  "step-core",
+ "step-wasm",
 ]
 
 [[package]]
