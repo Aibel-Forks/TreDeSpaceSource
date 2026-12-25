@@ -1,4 +1,4 @@
-// Placed items (CADM v10): an item drawn from a shared shape. World position =
+// Placed items (CADM v11): an item drawn from a shared shape. World position =
 // rotation * shape-local position + translation. Everything the cull and the
 // CPU need is brought to world space at pack time; only the vertex decode
 // applies the rotation, which it finds behind the item's colour.

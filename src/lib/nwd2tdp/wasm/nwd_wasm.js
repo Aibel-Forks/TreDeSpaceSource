@@ -105,7 +105,7 @@ export class Options {
     }
     /**
      * Store the triangles of items that are copies of each other once
-     * (`.tdp` format v10). Off by default. Only [`convert_streaming_tdp`]
+     * (`.tdp` format v11). Off by default. Only [`convert_streaming_tdp`]
      * looks at it.
      * @returns {boolean}
      */
@@ -211,7 +211,7 @@ export class Options {
     }
     /**
      * Store the triangles of items that are copies of each other once
-     * (`.tdp` format v10). Off by default. Only [`convert_streaming_tdp`]
+     * (`.tdp` format v11). Off by default. Only [`convert_streaming_tdp`]
      * looks at it.
      * @param {boolean} arg0
      */

@@ -1,11 +1,11 @@
-// Shared shapes (CADM v10): the same RVM imported with and without "Share
+// Shared shapes (CADM v11): the same RVM imported with and without "Share
 // repeated parts" must show the same model. Runs the committed RVM wasm, then
 // decodes the packed GPU buffers the way the vertex shaders do
 // (shaders/scene.ts placed_rotation / rotate_placed).
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { type ParsedModel, parseModel } from '../src/lib/model/format';
+import { type ParsedModel, parseModel, type SharedShapes } from '../src/lib/model/format';
 import {
   estimateItemFullBytes,
   ITEM_DROP,
@@ -92,6 +92,15 @@ function decodeMeshlet(p: PackedModel, cull: Uint32Array, infoU: Uint32Array, in
   return out;
 }
 
+/** The shared shapes of the file imported with sharing on. */
+function sharedShapes(): SharedShapes {
+  if (!shared.shared) {
+    throw new Error('nothing was shared');
+  }
+
+  return shared.shared;
+}
+
 const distance = (a: Vec3, b: Vec3): number => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 
 /** Largest distance from a corner of `a` to the nearest one of `b`. */
@@ -118,7 +127,7 @@ beforeAll(async () => {
   sharedCoarse = await parseModel('coarse', sharedFile.coarse);
 });
 
-describe('v10 file', () => {
+describe('v11 file', () => {
   it('has shared shapes and otherwise the tables of the unshared file', () => {
     expect(baked.shared).toBeNull();
     expect(shared.shared?.item.length).toBeGreaterThan(baked.itemCount / 2);
@@ -130,6 +139,31 @@ describe('v10 file', () => {
     expect(shared.cells).toEqual(baked.cells);
     expect(sharedCoarse.shared?.item).toEqual(shared.shared?.item);
     expect(sharedCoarse.shared?.rotation).toEqual(shared.shared?.rotation);
+  });
+
+  it('still reads the unreleased v10, whose placement table was not compressed', async () => {
+    const { item, shape, rotation, translation } = sharedShapes();
+    const v10 = new Uint8Array(sharedFile.full.byteLength + item.length * 36);
+    v10.set(new Uint8Array(sharedFile.full));
+    const dv = new DataView(v10.buffer);
+    dv.setUint32(4, 10, true);
+    dv.setBigUint64(256, BigInt(sharedFile.full.byteLength), true);
+    dv.setUint32(268, shared.colorGroups.length, true);
+    for (let p = 0; p < item.length; p++) {
+      const o = sharedFile.full.byteLength + p * 36;
+      dv.setUint32(o, item[p], true);
+      dv.setUint32(o + 4, shape[p], true);
+      rotation.subarray(p * 4, p * 4 + 4).forEach((v, k) => {
+        dv.setFloat32(o + 8 + k * 4, v, true);
+      });
+      translation.subarray(p * 3, p * 3 + 3).forEach((v, k) => {
+        dv.setFloat32(o + 24 + k * 4, v, true);
+      });
+    }
+
+    const old = await parseModel('v10', v10.buffer);
+    expect(old.shared).toEqual(shared.shared);
+    expect(old.itemToDr).toEqual(shared.itemToDr);
   });
 });
 

@@ -26,7 +26,7 @@ export interface RvmOptions {
   includeLines: boolean;
   lineWidth: number;
   alignElements: boolean;
-  /** Store the triangles of repeated items once (CADM v10). */
+  /** Store the triangles of repeated items once (CADM v11). */
   shareRepeats: boolean;
 }
 

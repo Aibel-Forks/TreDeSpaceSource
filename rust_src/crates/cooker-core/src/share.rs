@@ -1,4 +1,4 @@
-//! Item-level instancing (FORMAT v10): one stored copy of the triangles that
+//! Item-level instancing (FORMAT v11): one stored copy of the triangles that
 //! several items share, plus one placement per item.
 //!
 //! The importer says which items are copies ([`MergedPlacement`]); this module
@@ -37,7 +37,8 @@ const NO_ROTATION_EPS: f64 = 1e-7;
 type Vec3 = [f64; 3];
 type Mat3 = [Vec3; 3];
 
-/// One placed item in the packed file: `world = rotate(q, local) + translation`.
+/// One placed item, as the packed file holds it once the placement table is
+/// decompressed: `world = rotate(q, local) + translation`.
 ///
 /// # Layout (36 bytes, no implicit padding)
 ///
@@ -50,7 +51,7 @@ type Mat3 = [Vec3; 3];
 /// total: 36
 /// ```
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Zeroable, Pod, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Zeroable, Pod, PartialEq)]
 pub struct PlacementEntry {
     pub item: u32,
     pub shape: u32,
@@ -195,7 +196,8 @@ fn has_same_triangles(
 }
 
 /// Whether one stored shape plus a placement per item is smaller than every
-/// item keeping its own triangles.
+/// item keeping its own triangles. Judged by the uncompressed placement, which
+/// is what the viewer holds in memory.
 fn is_worth_sharing(color_groups: &[ColorGroup], v: &Variant) -> bool {
     let indices = color_groups[v.first.cg].range_indices(v.first.dr);
     let mut distinct = indices.to_vec();

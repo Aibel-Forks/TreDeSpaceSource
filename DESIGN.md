@@ -63,7 +63,7 @@ own. Key facts, kept here so the port history isn't lost:
   two-pass HiZ occlusion, TAA (Halton jitter + accumulation), MSAA per-sample
   edges, VBAO. Within 5–10 % of the native Vulkan renderer.
 - **Worker model DB** (`src/lib/modeldb/modeldbWorker.ts` via comlink): cooked `.tdp`
-  parsing (CADM v7–v10, meshopt-decoded), item states (12 B: flags/color/
+  parsing (CADM v7–v11, meshopt-decoded), item states (12 B: flags/color/
   transform idx), transform pool, selection ops, hierarchy paths, bounds.
 - **State**: tiny `createStore` (useSyncExternalStore) stores per domain,
   localStorage persistence where it matters; actions modules own mutation.
@@ -535,16 +535,19 @@ own. Key facts, kept here so the port history isn't lost:
   per-cell AABB + item start/count. Source ids and the id->item table are
   untouched, so hierarchy, selection and colour semantics do not change — only
   packing order. Always on (the wasm cooker passes `spatial_order: true`),
-  ~2 KB/model, free at runtime; the loader accepts v7-v10
+  ~2 KB/model, free at runtime; the loader accepts v7-v11
   (`src/lib/model/format.ts`).
-- **v10** adds **shared shapes** (+16 B header: placement table offset u64,
-  count u32, library colour-group index u32). The last colour group is then the
+- **v11** adds **shared shapes** (+16 B header: placement table offset u64,
+  count u32, compressed size u32). The last colour group is then the
   shape library: one draw range per shape, in shape-local coordinates, owned by
   no item. The table holds 36 B per placed item (dense item, shape, quaternion
-  xyzw, translation) in item order; a placed item keeps its own draw range with
+  xyzw, translation) in item order, meshopt-compressed like the geometry
+  streams (to about 15 B on real projects); a placed item keeps its own draw range with
   zero triangles, so every other table equals the v9 file's. Only written when
-  something is shared, today only by the RVM import option. See "Item-level
-  instancing".
+  something is shared, by the RVM, NWD and STEP import options. See "Item-level
+  instancing". (v10, never released, had the table uncompressed and the
+  library's colour-group index in the last header field; both readers still
+  take it.)
 - **In-browser cooking is live** (`src/lib/cooker/cookerWorker.ts` → the Rust wasm
   cooker in `src/lib/cooker/wasm/`, byte-identical to the reference cooker):
   GLBs are cooked to CADM on a worker, no offline `cad-cook` step. A merged
@@ -2280,7 +2283,7 @@ download/storage format if network size ever matters (bake it out at cook
 time), noting the baked-out result inherits the per-primitive item
 granularity and its worse meshlet fill.
 
-## Item-level instancing (CADM v10, RVM / NWD / STEP, experimental)
+## Item-level instancing (CADM v11, RVM / NWD / STEP, experimental)
 
 Repeated whole items share vertex and index bytes; nothing else changes. Off by
 default: Import Manager → RVM, NWD or STEP → "Share repeated parts". Its difference from the
@@ -2333,10 +2336,20 @@ and draw work are those of the unshared file.
   (`sharedShapeCosts`) and keeps it only while a packed item uses it.
 - **Huldra** (22,605 items): 18,692 placed; vertex + index bytes 8.62 → 4.42 MB,
   with the unchanged 2.68 MB of meshlet records 37 % less in total; files 8.26 →
-  6.09 MB. Frame time has not been measured.
+  5.62 MB. Frame time has not been measured.
 - **NWD samples**, `.tdp` bytes at the app's defaults: Huldra_Asbuilt (183,219
-  items) 100.1 → 59.7 MB with 134,127 items placed; the Revit samples
+  items) 100.1 → 56.3 MB with 134,127 items placed; the Revit samples
   Structural 7.4 → 1.3 MB and Architectural 4.4 → 1.9 MB.
+
+- **Large RVM projects** (five files, 8.1 GB of RVM, 3.9 million items, 87 %
+  placed): full files 1,512 → 888 MB, coarse files 509 → 514 MB. Storing the
+  rotations and positions as rounded integers would take the placement table
+  from about 15 to 11 B per item, at the cost of exactness; not done.
+- **Command line**: `cargo run --release -p rvm-cli -- -i <file.rvm> -o <dir>/
+  --tdp --coarse --share-repeats`, and `-p nwd-cli -- <file.nwd> -o <dir> --tdp
+  --coarse --share-repeats`. Both go through the bridge and cook options of the
+  wasm crates, which is why they depend on them. The STEP and IFC tools write
+  GLB only.
 
 ### Report
 

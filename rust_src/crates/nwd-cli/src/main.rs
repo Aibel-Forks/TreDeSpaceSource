@@ -63,13 +63,18 @@ struct Cli {
     props: bool,
 
     /// Cook every root straight to `.tdp` (the viewer's format) instead of
-    /// writing its GLB; the merged GLB only exists in memory.
+    /// writing its GLB. Merged mode only.
     #[arg(long)]
     tdp: bool,
 
     /// With `--tdp`: also write `<root>.coarse.tdp` (VRAM-budget variant).
-    #[arg(long)]
+    #[arg(long, requires = "tdp")]
     coarse: bool,
+
+    /// With `--tdp`: store the triangles of items that are copies of each
+    /// other once (the import option "Share repeated parts", experimental).
+    #[arg(long = "share-repeats", requires = "tdp")]
+    share_repeats: bool,
 
     /// Include Line primitives (construction/datum layer), rendered as "+"
     /// crosses. Off by default (rvm2glb parity).
@@ -204,11 +209,15 @@ fn main() -> ExitCode {
         meshopt_target_error: cli.meshopt_target_error,
         part_colors: cli.part_colors,
         unit_scale: cli.units,
-        share_repeats: false,
+        share_repeats: cli.share_repeats,
     };
     let diagnostic =
         cli.dump.is_some() || cli.names || cli.tree || cli.tree_md || cli.props || cli.inspect;
     if !diagnostic {
+        if cli.tdp && !matches!(cli.mode, ModeArg::Merged) {
+            eprintln!("--tdp needs --mode merged");
+            return ExitCode::FAILURE;
+        }
         return run::run(&cli, &opts);
     }
     // The diagnostic modes below read the whole file; conversion does not.
@@ -498,26 +507,4 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
-}
-
-/// GLB → cooked `.tdp` (+ coarse variant), with the RVM converter's cook
-/// options (`rvm-wasm::cook_merged`).
-fn cook_glb(
-    glb: &[u8],
-    compute_normals: bool,
-    coarsen: bool,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
-    let opts = cooker_core::CookOptions {
-        compute_normals,
-        dense_bounds: true,
-        coarsen: None,
-        spatial_order: true,
-    };
-    if !coarsen {
-        return cooker_core::cook(glb, opts)
-            .map(|o| (o.bytes, None))
-            .map_err(|e| e.to_string());
-    }
-    let (full, coarse) = cooker_core::cook_both(glb, opts).map_err(|e| e.to_string())?;
-    Ok((full.bytes, Some(coarse.bytes)))
 }

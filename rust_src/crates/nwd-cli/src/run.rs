@@ -6,7 +6,13 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use nwd_core::convert::{ConvertOptions, ConvertReport, Partition};
+use nwd_core::convert::{
+    convert_stream_cooked_partitioned, convert_stream_partitioned,
+    convert_streamed_cooked_partitioned, convert_streamed_partitioned, ConvertOptions,
+    ConvertReport, Partition,
+};
+use nwd_core::glb::MergedData;
+use nwd_wasm::{cook_merged, to_cooker_model};
 
 use crate::Cli;
 
@@ -137,50 +143,36 @@ impl Job<'_> {
                 status = Some(String::from_utf8_lossy(data).into_owned());
                 return Ok(());
             }
-            let mut outs: Vec<(String, Vec<u8>)> = Vec::new();
-            match name.strip_suffix(".glb").filter(|_| tdp) {
-                Some(stem) => {
-                    let (full, c) = crate::cook_glb(data, normals, coarse).map_err(|e| {
-                        write_err = Some(format!("cooking {name} failed: {e}"));
-                        nwd_core::Error::Decode(e)
-                    })?;
-                    outs.push((format!("{stem}.tdp"), full));
-                    if let Some(c) = c {
-                        outs.push((format!("{stem}.coarse.tdp"), c));
-                    }
-                }
-                None => outs.push((name.to_string(), data.to_vec())),
-            }
-            for (file, bytes) in outs {
-                let path = dir.join(&file);
-                std::fs::write(&path, &bytes).map_err(|e| {
-                    write_err = Some(format!("failed to write {}: {e}", path.display()));
-                    nwd_core::Error::Io(e)
-                })?;
-                println!("wrote {} ({} bytes)", path.display(), bytes.len());
-            }
+            let path = dir.join(name);
+            std::fs::write(&path, data).map_err(|e| {
+                write_err = Some(format!("failed to write {}: {e}", path.display()));
+                nwd_core::Error::Io(e)
+            })?;
+            println!("wrote {} ({} bytes)", path.display(), data.len());
             Ok(())
         };
+        let mut cook = |merged: MergedData, stem: &str| {
+            let (full, coarse) = cook_merged(to_cooker_model(merged), normals, coarse)?;
+            let mut files = vec![(format!("{stem}.tdp"), full)];
+            files.extend(coarse.map(|bytes| (format!("{stem}.coarse.tdp"), bytes)));
+            Ok(files)
+        };
 
-        let streamed = nwd_core::convert::convert_streamed_partitioned(
-            self.input,
-            self.opts,
-            part,
-            self.source_name,
-            &mut sink,
-        );
+        let (opts, name) = (self.opts, self.source_name);
+        let streamed = if tdp {
+            convert_streamed_cooked_partitioned(self.input, opts, part, name, &mut cook, &mut sink)
+        } else {
+            convert_streamed_partitioned(self.input, opts, part, name, &mut sink)
+        };
         let report = match streamed {
             Ok(Some(r)) => Ok(r),
             // shard 0 converts this file whole; the others never read it
             Ok(None) if !part.takes_whole_file() => Ok(ConvertReport::empty()),
             Ok(None) => match std::fs::read(&self.cli.input) {
-                Ok(bytes) => nwd_core::convert::convert_stream_partitioned(
-                    &bytes,
-                    self.opts,
-                    part,
-                    self.source_name,
-                    &mut sink,
+                Ok(bytes) if tdp => convert_stream_cooked_partitioned(
+                    &bytes, opts, part, name, &mut cook, &mut sink,
                 ),
+                Ok(bytes) => convert_stream_partitioned(&bytes, opts, part, name, &mut sink),
                 Err(e) => return Err(format!("failed to read {}: {e}", self.cli.input.display())),
             },
             Err(e) => Err(e),

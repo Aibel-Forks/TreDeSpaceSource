@@ -112,7 +112,7 @@ pub fn cook_merged_model(
     Ok(to_result(out, None))
 }
 
-/// Build the coarse variant of an already-cooked `.tdp` (CADM v7–v10) — no
+/// Build the coarse variant of an already-cooked `.tdp` (CADM v7–v11) — no
 /// source file needed. Geometry is rebuilt from the packed meshlet streams and
 /// re-coarsened with the default settings; the item table, hierarchy, cell
 /// table and bounds are copied verbatim, so the output is a valid residency

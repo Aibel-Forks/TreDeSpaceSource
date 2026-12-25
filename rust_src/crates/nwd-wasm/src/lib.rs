@@ -70,7 +70,7 @@ pub struct Options {
     /// Workers converting the file side by side (default 1).
     pub shards: u32,
     /// Store the triangles of items that are copies of each other once
-    /// (`.tdp` format v10). Off by default. Only [`convert_streaming_tdp`]
+    /// (`.tdp` format v11). Off by default. Only [`convert_streaming_tdp`]
     /// looks at it.
     pub share_repeats: bool,
 }

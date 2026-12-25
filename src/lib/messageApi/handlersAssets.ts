@@ -68,7 +68,7 @@ async function importAndReport(
       ran = await assetsActions.importStep(file, { folder, store, ...behaviour });
       break;
     case 'tdp': {
-      // already-cooked file: stored as-is (validated as CADM v7–v10 by the
+      // already-cooked file: stored as-is (validated as CADM v7–v11 by the
       // importer, which also rebuilds the coarse variant from these bytes and
       // records the md5 of the .tdp itself). The extension routes the
       // importer's cook/store branch, so guarantee it.

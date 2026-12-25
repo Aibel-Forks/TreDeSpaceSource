@@ -12,7 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 nwd-core = { path = "../nwd-core" }
-cooker-core = { path = "../cooker-core" }
+# `--tdp`: the bridge to the cooker and its options, so the tool writes the
+# bytes the app writes
+nwd-wasm = { path = "../nwd-wasm" }
 cli-threads = { path = "../cli-threads", features = ["rayon"] }
 clap = { version = "4", features = ["derive"] }
 serde_json.workspace = true

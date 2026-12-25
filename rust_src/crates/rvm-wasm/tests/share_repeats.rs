@@ -1,16 +1,17 @@
-//! Sharing repeated items (format v10) against the same files cooked without
+//! Sharing repeated items (format v11) against the same files cooked without
 //! it: every table must be identical and every placed item must have the
 //! triangles it had before, where it had them. Skips without the samples.
 
 use std::path::PathBuf;
 
+use cooker_core::{CoarsenOptions, coarsen_tdp};
 use rvm_core::io::MemSink;
 use rvm_core::{ConvertOptions, convert_cooked};
 use rvm_wasm::{cook_merged, to_cooker_model};
 
 #[path = "../../cooker-core/tests/support/cooked_file.rs"]
 mod cooked_file;
-use cooked_file::assert_same_model;
+use cooked_file::{assert_same_model, to_v10};
 
 fn samples() -> Vec<(String, Vec<u8>)> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../convertSamples/rvm");
@@ -71,5 +72,20 @@ fn shared_files_show_the_same_model() {
         for ((baked, baked_coarse), (shared, coarse)) in without.iter().zip(&with) {
             assert_same_model(&name, (baked, baked_coarse), (shared, coarse));
         }
+    }
+}
+
+#[test]
+fn files_with_a_raw_placement_table_still_read() {
+    let Some((_, rvm)) = samples()
+        .into_iter()
+        .find(|(name, _)| name == "HA-TELE.RVM")
+    else {
+        eprintln!("Huldra samples missing — skipping");
+        return;
+    };
+    for (shared, _) in cook_sites(&rvm, true) {
+        let coarsen = |tdp: &[u8]| coarsen_tdp(tdp, CoarsenOptions::default()).unwrap();
+        assert!(coarsen(&to_v10(&shared)) == coarsen(&shared));
     }
 }

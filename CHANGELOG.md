@@ -6,6 +6,30 @@ version at release time. See CLAUDE.md for the rule.
 
 Entries from before the stable pilot (0.26.1) have been removed.
 
+- **2026.12.25** (>0.26.22):
+  Files with shared repeated parts are smaller: the list that says where each
+  shared item sits is now compressed (from 36 to about 15 bytes per item, no
+  precision lost). It is stored in the full and in the coarse file, and could
+  make the coarse file larger than without sharing. On five large RVM projects
+  (8.1 GB of RVM) sharing now takes the full files from 1,512 to 888 MB, where
+  it was 959 MB, and leaves the coarse files at their unshared size. Such a
+  file is CADM v11. Files imported as v10 in the last days still load; v10 was
+  never released. All wasm modules with the cooker in them were rebuilt.
+
+  RVM import: an incomplete file now gives an error in the Console, saying how
+  far it could be read. It is recognised by its missing end marker, whether it
+  was cut short or a copy that stopped partway left zeros at the end. What
+  could be read is still imported. Before, the missing parts were not
+  mentioned. The converter's messages are now also shown when an import
+  produces nothing.
+
+  Command line tools: the RVM converter can write `.tdp` files (`--tdp`, with
+  `--coarse` for the simplified variants), and both it and the NWD converter
+  can share repeated parts (`--share-repeats`, off by default). The NWD
+  converter's `--tdp` now cooks the way the app does, without a GLB in between;
+  the models are byte for byte the same, and its status file lists the `.tdp`
+  names instead of GLB names.
+
 - **2026.12.24** (>0.26.22):
   "Share repeated parts" (experimental, off by default) now also for NWD
   (hotkey ALT 1794) and STEP (ALT 1143) imports. It works as for RVM: identical

@@ -14,7 +14,7 @@ export interface StepOptions {
   /** Tessellation sub-workers (0 = tessellate in the coordinator). Each one
    *  holds its own copy of the file index, so more = faster but more memory. */
   workers: number;
-  /** Store the triangles of repeated items once (CADM v10). */
+  /** Store the triangles of repeated items once (CADM v11). */
   shareRepeats: boolean;
 }
 

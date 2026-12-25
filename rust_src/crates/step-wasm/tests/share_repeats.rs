@@ -1,4 +1,4 @@
-//! Sharing repeated items (format v10) against the same files cooked without
+//! Sharing repeated items (format v11) against the same files cooked without
 //! it: identical tables, and every placed item with the triangles it had
 //! before, where it had them. The tessellation is shared between placements
 //! already, so nothing but the storage may change.

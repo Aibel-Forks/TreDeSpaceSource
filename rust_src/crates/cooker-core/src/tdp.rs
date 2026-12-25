@@ -1,4 +1,4 @@
-//! Cooked `.tdp` (CADM v7–v10) → coarse variant, with no source file needed.
+//! Cooked `.tdp` (CADM v7–v11) → coarse variant, with no source file needed.
 //!
 //! Reads a packed model back into cooker memory, then runs the SAME coarsen →
 //! meshletize → pack pipeline the GLB path uses. The input file's item table,
@@ -37,8 +37,8 @@ const WELD_GRID: f32 = 1e-3;
 ///
 /// The output matches what cooking the original source with `coarsen` would
 /// have produced, up to quantization error in vertex positions, and mirrors
-/// the input's format version (v7 in → v7 out, etc.). Fails on wrong
-/// magic/version or a structurally truncated file.
+/// the input's format version (v7 in → v7 out, etc.; v10 becomes v11). Fails
+/// on wrong magic/version or a structurally truncated file.
 pub fn coarsen_tdp(tdp: &[u8], opts: CoarsenOptions) -> Result<Vec<u8>> {
     coarsen_tdp_with_progress(tdp, opts, &mut |_, _| {})
 }
@@ -109,7 +109,7 @@ impl TdpFile {
         let header: ModelFileHeader = read_pod(b, 0)?;
         anyhow::ensure!(header.magic == MAGIC, "not a CADM file");
         let ver = header.format_version;
-        anyhow::ensure!((7..=10).contains(&ver), "unsupported CADM version {ver}");
+        anyhow::ensure!((7..=11).contains(&ver), "unsupported CADM version {ver}");
 
         let bounds = (header.bounds_min, header.bounds_max);
         let dense = if ver >= 8 {
@@ -127,12 +127,11 @@ impl TdpFile {
         let placements: Vec<PlacementEntry> = if ver >= 10 {
             let off = read_pod::<u64>(b, 256)? as usize;
             let count = read_pod::<u32>(b, 264)? as usize;
-            let library: u32 = read_pod(b, 268)?;
-            anyhow::ensure!(
-                library + 1 == header.color_group_count,
-                "shape library is not the last colour group"
-            );
-            read_pod_slice(b, off, count)?
+            if ver >= 11 {
+                decode_stream(b, off as u64, read_pod(b, 268)?, count)?
+            } else {
+                read_pod_slice(b, off, count)?
+            }
         } else {
             Vec::new()
         };

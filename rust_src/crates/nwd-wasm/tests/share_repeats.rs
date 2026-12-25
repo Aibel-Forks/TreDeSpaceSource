@@ -1,4 +1,4 @@
-//! Sharing repeated items (format v10) against the same files cooked without
+//! Sharing repeated items (format v11) against the same files cooked without
 //! it. Skips without the samples.
 //!
 //! With the vertex weld off the two must be the same model down to the

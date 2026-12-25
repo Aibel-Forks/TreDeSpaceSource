@@ -1,4 +1,4 @@
-// Parser for the cooked .tdp format (CADM v7–v10) produced by the cooker.
+// Parser for the cooked .tdp format (CADM v7–v11) produced by the cooker.
 // Layout reference: crates/cad-format/src/*.rs and cad-cooker/src/cook.rs.
 // All meshlet streams are compressed with the meshoptimizer vertex codec.
 import { MeshoptDecoder } from 'meshoptimizer';
@@ -42,7 +42,7 @@ export interface CellTable {
   itemCount: Uint32Array;
 }
 
-/** v10 shared shapes: triangles that several items have in common, stored
+/** Shared shapes (v11, and the unreleased v10): triangles that several items have in common, stored
  *  once, and where each of those items puts them. A placed item keeps its
  *  colour group and draw range, but the range is empty. */
 export interface SharedShapes {
@@ -72,7 +72,7 @@ export interface ParsedModel {
   hierarchy: Hierarchy;
   /** v9 spatial cells (null on v7/v8 files). */
   cells: CellTable | null;
-  /** v10 shared shapes (null when every item has its own triangles). */
+  /** Shared shapes (null when every item has its own triangles). */
   shared: SharedShapes | null;
 }
 
@@ -80,14 +80,14 @@ const MAGIC = 0x4d444143; // "CADM" little-endian
 // v7 = the reference cooker's output; v8 (our wasm cooker) appends the
 // 10th–90th percentile "dense bounds" to the header (+24 bytes).
 const FORMAT_MIN = 7;
-const FORMAT_MAX = 10;
+const FORMAT_MAX = 11;
 const HEADER_SIZE_V7 = 216;
 /** v8 appends dense bounds (24 B); v9 appends the cell-table pointer (16 B). */
 const HEADER_SIZE_V8 = HEADER_SIZE_V7 + 24;
 const HEADER_SIZE_V9 = HEADER_SIZE_V8 + 16;
-/** v10 appends the placement-table pointer (16 B). */
+/** v10 appends the placement-table pointer (16 B); v11 compresses the table. */
 const HEADER_SIZE_V10 = HEADER_SIZE_V9 + 16;
-/** One v10 placement: item, shape, quaternion[4], translation[3]. */
+/** One placement: item, shape, quaternion[4], translation[3]. */
 const PLACEMENT_SIZE = 36;
 /** One CellEntry in the v9 cell table: aabb_min[3], aabb_max[3], start, count. */
 const CELL_ENTRY_SIZE = 32;
@@ -99,7 +99,7 @@ export function cookedHeaderSize(version: number): number | null {
   if (version < FORMAT_MIN || version > FORMAT_MAX) {
     return null;
   }
-  return [HEADER_SIZE_V7, HEADER_SIZE_V8, HEADER_SIZE_V9, HEADER_SIZE_V10][version - FORMAT_MIN];
+  return [HEADER_SIZE_V7, HEADER_SIZE_V8, HEADER_SIZE_V9, HEADER_SIZE_V10, HEADER_SIZE_V10][version - FORMAT_MIN];
 }
 
 function decodeStream(file: Uint8Array, offset: number, csize: number, count: number, stride: number): Uint8Array {
@@ -224,7 +224,7 @@ export async function parseModel(name: string, bytes: ArrayBuffer): Promise<Pars
       normals,
     });
   }
-  const shared = version >= 10 ? readSharedShapes(name, dv, colorGroups) : null;
+  const shared = version >= 10 ? readSharedShapes(name, file, version, colorGroups) : null;
 
   // items section: dense ItemIndex -> (color group, draw-range index)
   const itemCount = dv.getUint32(itemsOffset, true);
@@ -281,30 +281,36 @@ export async function parseModel(name: string, bytes: ArrayBuffer): Promise<Pars
   };
 }
 
-/** v10: take the shape library off the end of the colour groups and read the
- *  placement table. */
-function readSharedShapes(name: string, dv: DataView, colorGroups: ColorGroup[]): SharedShapes {
+/** Take the shape library off the end of the colour groups and read the
+ *  placement table: compressed in v11, raw in v10. */
+function readSharedShapes(name: string, file: Uint8Array, version: number, colorGroups: ColorGroup[]): SharedShapes {
+  const dv = new DataView(file.buffer, file.byteOffset, file.byteLength);
   const offset = Number(dv.getBigUint64(256, true));
   const count = dv.getUint32(264, true);
-  const libraryIndex = dv.getUint32(268, true);
   const library = colorGroups.pop();
-  if (!library || libraryIndex !== colorGroups.length) {
-    throw new Error(`${name}: the shape library is not the last colour group`);
+  if (!library) {
+    throw new Error(`${name}: the shape library is missing`);
   }
+
+  const bytes =
+    version >= 11
+      ? decodeStream(file, offset, dv.getUint32(268, true), count, PLACEMENT_SIZE)
+      : file.subarray(offset, offset + count * PLACEMENT_SIZE);
+  const table = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
   const item = new Uint32Array(count);
   const shape = new Uint32Array(count);
   const rotation = new Float32Array(count * 4);
   const translation = new Float32Array(count * 3);
   for (let p = 0; p < count; p++) {
-    const o = offset + p * PLACEMENT_SIZE;
-    item[p] = dv.getUint32(o, true);
-    shape[p] = dv.getUint32(o + 4, true);
+    const o = p * PLACEMENT_SIZE;
+    item[p] = table.getUint32(o, true);
+    shape[p] = table.getUint32(o + 4, true);
     for (let k = 0; k < 4; k++) {
-      rotation[p * 4 + k] = dv.getFloat32(o + 8 + k * 4, true);
+      rotation[p * 4 + k] = table.getFloat32(o + 8 + k * 4, true);
     }
     for (let k = 0; k < 3; k++) {
-      translation[p * 3 + k] = dv.getFloat32(o + 24 + k * 4, true);
+      translation[p * 3 + k] = table.getFloat32(o + 24 + k * 4, true);
     }
   }
   return { library, item, shape, rotation, translation };

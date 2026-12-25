@@ -44,7 +44,7 @@ export interface NwdOptions {
   simplifyError: number;
   /** What the file's coordinates are in (the output is metres). */
   units: NwdUnits;
-  /** Store the triangles of repeated items once (CADM v10). */
+  /** Store the triangles of repeated items once (CADM v11). */
   shareRepeats: boolean;
 }
 

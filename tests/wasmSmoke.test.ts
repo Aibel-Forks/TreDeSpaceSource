@@ -264,7 +264,7 @@ describe('committed wasm: Navisworks options', () => {
     expect(size(simplified)).toBeLessThan(size(kept));
   });
 
-  it('stores repeated items once when asked (CADM v10)', async () => {
+  it('stores repeated items once when asked (CADM v11)', async () => {
     const mem = createMemIo(read(NWD_SAMPLE));
     const o = new nwdWasm.Options();
     o.share_repeats = true;
@@ -336,7 +336,7 @@ describe('committed wasm: STEP', () => {
     expect({ colored: md5(viaRam.full) }).toMatchSnapshot();
   });
 
-  it('stores repeated items once when asked (CADM v10)', async () => {
+  it('stores repeated items once when asked (CADM v11)', async () => {
     const { io, files } = createMemIo(read(STEP_ASSEMBLY_SAMPLE));
     const session = new stepWasm.StepSession(io, STEP_DEFLECTION_MM, STEP_MAX_ANGLE_DEG, true, false, true, true);
     const none = new Uint32Array();

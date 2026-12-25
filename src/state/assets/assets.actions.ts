@@ -1617,17 +1617,9 @@ export const assetsActions = {
           ),
           workerDied,
         ]);
-        if (files.length === 0) {
-          consoleActions.log('error', `Assets: ${file.name} produced no geometry — nothing imported`);
-          return;
-        }
-        const cooked = files.filter((f) => !/\.coarse\.tdp$/i.test(f.name));
-        consoleActions.log(
-          'info',
-          `Assets: ${file.name} → ${cooked.length} cooked file(s) in ${((performance.now() - t0) / 1000).toFixed(1)} s`,
-        );
         // status_file.json (written to the temp dir by the worker): per-GLB
-        // parent path (folder hierarchy) + warnings
+        // parent path (folder hierarchy) + warnings, which come first because
+        // they explain a file that gave nothing
         const parents = new Map<string, string[]>();
         try {
           const st = JSON.parse(new TextDecoder().decode(await readFile(temp, 'status_file.json'))) as {
@@ -1643,6 +1635,15 @@ export const assetsActions = {
         } catch (e) {
           consoleActions.log('error', `RVM: could not read status_file.json: ${e}`);
         }
+        if (files.length === 0) {
+          consoleActions.log('error', `Assets: ${file.name} produced no geometry — nothing imported`);
+          return;
+        }
+        const cooked = files.filter((f) => !/\.coarse\.tdp$/i.test(f.name));
+        consoleActions.log(
+          'info',
+          `Assets: ${file.name} → ${cooked.length} cooked file(s) in ${((performance.now() - t0) / 1000).toFixed(1)} s`,
+        );
         // phase 2 — the files are ALREADY cooked; they just move into the
         // store. Each goes under <import folder>/<its parent path>,
         // with its coarse sibling alongside.

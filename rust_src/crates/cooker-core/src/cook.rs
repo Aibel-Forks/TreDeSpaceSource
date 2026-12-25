@@ -238,7 +238,7 @@ pub struct MergedModel {
     pub nodes: Vec<MergedNode>,
     pub hierarchy: Vec<MergedHierarchyEntry>,
     /// Items that are copies of each other, for storing their triangles once
-    /// (format v10). Empty = every item keeps its own, as before. The geometry
+    /// (format v11). Empty = every item keeps its own, as before. The geometry
     /// in `nodes` is complete either way.
     pub placements: Vec<MergedPlacement>,
 }
@@ -437,7 +437,7 @@ struct Prepared {
     /// Diagonal of the dense box — the coarsen pass's tiny-item cut scale.
     /// Only computed when a coarse variant was requested.
     dense_diag: f32,
-    /// Items drawn from the shape library (v10); the library is then the last
+    /// Items drawn from the shape library (v11); the library is then the last
     /// of `color_groups`. Empty = no library.
     placements: Vec<PlacementEntry>,
 }
@@ -625,7 +625,7 @@ fn prepare(model: MergedModel, opts: CookOptions, want_coarse: bool) -> Result<P
         .unwrap_or(0.0);
 
     // 7. Shape library. Last, so every table and box above comes from the full
-    // geometry and is the same with and without sharing. v10 builds on the v8
+    // geometry and is the same with and without sharing. v11 builds on the v8
     // and v9 header fields, so it is only written when those are.
     let can_share = opts.dense_bounds && opts.spatial_order;
     let mut placements = Vec::new();
@@ -1123,18 +1123,19 @@ pub(crate) fn pack_binary(
     // offset is unchanged, only the color-group array moves from 216 to 240.
     // v9 appends the cell-table pointer after that (offset u64 + count u32 +
     // pad), moving the array to 256. Older readers ignore what they do not know.
-    // v10 appends the placement-table pointer (offset u64 + count u32 + the
-    // library's colour-group index u32), moving it to 272.
+    // v11 appends the placement-table pointer (offset u64 + count u32 +
+    // compressed size u32), moving it to 272. (v10, never released, stored the
+    // table raw and the library's colour-group index in the last field.)
     let v9 = !cell_table.is_empty();
-    let v10 = !placements.is_empty();
+    let v11 = !placements.is_empty();
     anyhow::ensure!(
-        !v10 || (v9 && dense.is_some()),
+        !v11 || (v9 && dense.is_some()),
         "shared shapes need the cell table and dense bounds"
     );
     let header_size: usize = ModelFileHeader::color_groups_offset() as usize
         + if dense.is_some() { 24 } else { 0 }
         + if v9 { 16 } else { 0 }
-        + if v10 { 16 } else { 0 };
+        + if v11 { 16 } else { 0 };
     let cg_headers_start: usize = header_size;
     let mut offset: u64 = cg_headers_start as u64 + n_cg as u64 * cg_header_size as u64;
 
@@ -1214,7 +1215,8 @@ pub(crate) fn pack_binary(
     // v9 cell table last — a fixed-size trailer that older readers never look at
     let cell_table_off = id_item_off + id_item_table.len() as u64 * 8;
     let placements_off = cell_table_off + cell_table.len() as u64 * 32;
-    let total_size = placements_off + std::mem::size_of_val(placements) as u64;
+    let placements_c = encode_stream(placements)?;
+    let total_size = placements_off + placements_c.len() as u64;
 
     let (bounds_min, bounds_max) = bounds;
 
@@ -1223,8 +1225,8 @@ pub(crate) fn pack_binary(
     {
         let mut h = ModelFileHeader::zeroed();
         h.magic = MAGIC;
-        h.format_version = if v10 {
-            FORMAT_VERSION + 3
+        h.format_version = if v11 {
+            FORMAT_VERSION + 4
         } else if v9 {
             FORMAT_VERSION + 2
         } else if dense.is_some() {
@@ -1248,16 +1250,12 @@ pub(crate) fn pack_binary(
             write_at(&mut buf, 240, &cell_table_off.to_ne_bytes());
             write_at(&mut buf, 248, &(cell_table.len() as u32).to_ne_bytes());
         }
-        if v10 {
-            // placement pointer at 256: offset u64, count u32, library group u32
+        if v11 {
+            // placement pointer at 256: offset u64, count u32, compressed size u32
             write_at(&mut buf, 256, &placements_off.to_ne_bytes());
             write_at(&mut buf, 264, &(placements.len() as u32).to_ne_bytes());
-            write_at(&mut buf, 268, &(n_cg as u32 - 1).to_ne_bytes());
-            write_at(
-                &mut buf,
-                placements_off as usize,
-                bytemuck::cast_slice(placements),
-            );
+            write_at(&mut buf, 268, &(placements_c.len() as u32).to_ne_bytes());
+            write_at(&mut buf, placements_off as usize, &placements_c);
         }
     }
     if v9 {

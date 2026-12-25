@@ -2,7 +2,8 @@ mod io;
 
 use clap::{Parser, ValueEnum};
 use io::{DirSink, FileInput};
-use rvm_core::{ConvertOptions, OutputMode, convert};
+use rvm_core::{ConvertOptions, OutputMode, OutputSink, convert, convert_cooked};
+use rvm_wasm::{cook_merged, to_cooker_model};
 
 /// Output mode.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +30,7 @@ impl From<Mode> for OutputMode {
     }
 }
 
-/// RVM to GLB converter (merged-per-colour, instanced, or standard)
+/// RVM to GLB converter (merged-per-colour, instanced, or standard), or to cooked .tdp
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
 struct Args {
@@ -104,10 +105,28 @@ struct Args {
     /// yellow, one-offs grey — so you can see what actually got instanced.
     #[arg(long = "highlight-instance", default_value_t = false)]
     highlight_instance: bool,
+
+    /// Cook every site straight to `.tdp` (the viewer's format) instead of
+    /// writing its GLB. Merged mode only.
+    #[arg(long, conflicts_with = "extract_json")]
+    tdp: bool,
+
+    /// With `--tdp`: also write `<site>.coarse.tdp` (VRAM-budget variant).
+    #[arg(long, requires = "tdp")]
+    coarse: bool,
+
+    /// With `--tdp`: store the triangles of items that are copies of each
+    /// other once (the import option "Share repeated parts", experimental).
+    #[arg(long = "share-repeats", requires = "tdp")]
+    share_repeats: bool,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    anyhow::ensure!(
+        !args.tdp || args.mode == Mode::Merged,
+        "--tdp needs --mode merged"
+    );
 
     let source_name = std::path::Path::new(&args.input)
         .file_name()
@@ -129,7 +148,7 @@ fn main() -> anyhow::Result<()> {
         highlight_instance: args.highlight_instance,
         dry_run: args.dry_run,
         extract_json: args.extract_json,
-        share_repeats: false,
+        share_repeats: args.share_repeats,
         source_name,
     };
 
@@ -139,9 +158,31 @@ fn main() -> anyhow::Result<()> {
     let start = std::time::Instant::now();
 
     let dir = args.output.clone();
-    let report = convert(Box::new(input), &mut sink, &opts, &mut |p| {
+    let mut progress = |p: &rvm_core::Progress| {
         println!("File created: {}{}", dir, p.output_name);
-    })
+    };
+    let report = if args.tdp {
+        let coarse = args.coarse;
+        let coarse_dir = args.output.clone();
+        convert_cooked(
+            Box::new(input),
+            &mut sink,
+            &opts,
+            &mut progress,
+            Box::new(move |merged, stem| {
+                let (full, coarse) = cook_merged(to_cooker_model(merged), false, coarse)?;
+                if let Some(bytes) = coarse {
+                    DirSink::new(&coarse_dir)
+                        .open(&format!("{stem}.coarse.tdp"))
+                        .and_then(|mut file| file.write(&bytes))
+                        .map_err(|e| format!("writing {stem}.coarse.tdp: {e}"))?;
+                }
+                Ok(full)
+            }),
+        )
+    } else {
+        convert(Box::new(input), &mut sink, &opts, &mut progress)
+    }
     .map_err(anyhow::Error::msg)?;
 
     for &(index, rgb) in &report.color_overrides {

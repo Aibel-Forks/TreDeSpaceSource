@@ -1,5 +1,5 @@
 //! Reads cooked `.tdp` files back into items and triangles, and compares a file
-//! with shared repeats (format v10) against the same model cooked without. Used
+//! with shared repeats (format v11) against the same model cooked without. Used
 //! by the `share_repeats` tests of the converter crates.
 #![allow(dead_code)] // no test uses all of it
 
@@ -10,7 +10,7 @@ use cad_format::{
     ColorGroupHeader, HierarchyEntry, HierarchySectionHeader, IdItemEntry, ItemsSectionHeader,
     MeshletDesc, ModelFileHeader,
 };
-use cooker_core::{coarsen_tdp, CoarsenOptions, PlacementEntry};
+use cooker_core::{CoarsenOptions, PlacementEntry, coarsen_tdp};
 
 /// The cooker's own limit plus f32 world coordinates and quantization.
 const MAX_ERROR_M: f64 = 0.003;
@@ -85,7 +85,7 @@ fn place(p: &PlacementEntry, v: Point) -> Point {
 pub fn decode_file(b: &[u8]) -> Decoded {
     let h: ModelFileHeader = read(b, 0);
     let version = h.format_version;
-    let groups_at = if version == 10 { 272 } else { 256 };
+    let groups_at = if version == 11 { 272 } else { 256 };
     let (mut ids, mut corners) = (Vec::new(), Vec::new());
     for g in 0..h.color_group_count as usize {
         let cg: ColorGroupHeader = read(b, groups_at + g * size_of::<ColorGroupHeader>());
@@ -114,13 +114,8 @@ pub fn decode_file(b: &[u8]) -> Decoded {
     );
     keep(read(b, 240), read::<u32>(b, 248) as usize * 32);
 
-    let placements = if version == 10 {
-        assert_eq!(read::<u32>(b, 268) + 1, h.color_group_count);
-        read_vec(
-            b,
-            read::<u64>(b, 256) as usize,
-            read::<u32>(b, 264) as usize,
-        )
+    let placements = if version == 11 {
+        decode(b, read(b, 256), read(b, 268), read::<u32>(b, 264) as usize)
     } else {
         Vec::new()
     };
@@ -133,6 +128,19 @@ pub fn decode_file(b: &[u8]) -> Decoded {
         corners,
         placements,
     }
+}
+
+/// A v11 file as the unreleased v10 had it: the placement table raw, and the
+/// library's colour-group index where v11 has the compressed size.
+pub fn to_v10(v11: &[u8]) -> Vec<u8> {
+    let mut b = v11.to_vec();
+    let groups: u32 = read(v11, 8);
+    let table = decode_file(v11).placements;
+    b[4..8].copy_from_slice(&10u32.to_ne_bytes());
+    b[256..264].copy_from_slice(&(v11.len() as u64).to_ne_bytes());
+    b[268..272].copy_from_slice(&(groups - 1).to_ne_bytes());
+    b.extend_from_slice(bytemuck::cast_slice(&table));
+    b
 }
 
 fn decode_group(b: &[u8], cg: &ColorGroupHeader) -> (Vec<u32>, Vec<Corners>) {
@@ -228,7 +236,7 @@ pub fn assert_same_model(
 ) -> Checked {
     let (a, b) = (decode_file(baked), decode_file(shared));
     assert_eq!(a.version, 9);
-    assert_eq!(b.version, 10, "{name}: nothing shared");
+    assert_eq!(b.version, 11, "{name}: nothing shared");
     assert_same_tables(&a, &b, name);
 
     let mut worst = 0.0f64;

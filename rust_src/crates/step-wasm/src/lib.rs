@@ -207,7 +207,7 @@ impl StepSession {
     /// Index the input (`Io.read` by range; `Io.progress` phase 0 = bytes
     /// scanned), resolve units, build the colour map and assembly.
     /// `share_repeats` makes `finish` store the triangles of items that are
-    /// copies of each other once (`.tdp` format v10).
+    /// copies of each other once (`.tdp` format v11).
     #[wasm_bindgen(constructor)]
     pub fn new(
         io: Io,

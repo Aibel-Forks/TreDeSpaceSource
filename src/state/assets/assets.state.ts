@@ -143,7 +143,7 @@ export interface RvmImportOptions {
   lineWidth: number;
   /** Round circle tessellation to multiples of 4 (better flat shading). */
   alignElements: boolean;
-  /** Store the triangles of repeated items once (CADM v10, experimental). */
+  /** Store the triangles of repeated items once (CADM v11, experimental). */
   shareRepeats: boolean;
 }
 
@@ -193,7 +193,7 @@ export interface NwdImportOptions {
    *  file. Files the per-root path does not take use one worker whatever
    *  this says. */
   workers: number;
-  /** Store the triangles of repeated items once (CADM v10, experimental). */
+  /** Store the triangles of repeated items once (CADM v11, experimental). */
   shareRepeats: boolean;
 }
 
@@ -223,7 +223,7 @@ export interface StepImportOptions {
    *  machine can spare, up to 5). Each holds its own copy of the file index:
    *  more = faster, but more memory. */
   workers: number;
-  /** Store the triangles of repeated items once (CADM v10, experimental). */
+  /** Store the triangles of repeated items once (CADM v11, experimental). */
   shareRepeats: boolean;
 }
 

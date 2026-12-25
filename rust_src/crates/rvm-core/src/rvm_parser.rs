@@ -832,8 +832,16 @@ impl RvmParser {
         sink: &mut dyn OutputSink,
         progress: &mut dyn FnMut(&Progress),
     ) -> anyhow::Result<()> {
+        let mut has_end = false;
+        let mut chunk_at = 0;
         while self.pos + 24 <= self.file_len {
+            chunk_at = self.pos;
             let (cid, next_abs) = self.read_chunk_header();
+            // The file stops inside this chunk: its body is not all there, so
+            // what would be read from it is not what was written.
+            if next_abs > self.file_len && cid != END_ {
+                break;
+            }
 
             match cid {
                 HEAD => {
@@ -917,6 +925,7 @@ impl RvmParser {
                     // parse_prim seeks to next_abs already
                 }
                 END_ => {
+                    has_end = true;
                     break;
                 }
                 _ => {
@@ -928,6 +937,11 @@ impl RvmParser {
                     }
                 }
             }
+        }
+
+        if !has_end {
+            self.errors
+                .push(incomplete_file_warning(chunk_at, self.file_len));
         }
 
         // Flush the final root
@@ -1301,6 +1315,21 @@ fn kind_from_u32(k: u32) -> Option<GeometryKind> {
     })
 }
 
+/// The warning for a file without its closing `END:` chunk, every complete RVM
+/// having one: cut short, or (a copy that stopped partway) zeros from
+/// `read_to` on.
+fn incomplete_file_warning(read_to: u64, file_len: u64) -> String {
+    const MB: f64 = 1e6;
+    let percent = 100.0 * read_to as f64 / file_len.max(1) as f64;
+    format!(
+        "The file is incomplete or damaged: its end marker is missing and it could be read only \
+         up to {:.1} of {:.1} MB ({percent:.0} %). Parts of the model are missing; copy or export \
+         the file again.",
+        read_to as f64 / MB,
+        file_len as f64 / MB,
+    )
+}
+
 /// Scan a byte buffer for RVM COLR blocks, returning `(color_index, rgb)` pairs.
 /// Matches the C++ signature check: "COLR" (one char per 4-byte word) at i,+4,+8,+12,
 /// validation bytes 0,0,0,1 at i+17..=20, index (big-endian) at i+25..=28, and RGB at
@@ -1502,6 +1531,47 @@ mod tests {
         assert!(whole_md5.len() > 1);
         assert_eq!(whole_md5, short_md5);
         assert!(whole_files == short_files);
+    }
+
+    #[test]
+    fn an_incomplete_file_gives_a_warning_and_what_was_read() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../convertSamples/rvm/HA-TELE.RVM"
+        );
+        let Ok(data) = std::fs::read(path) else {
+            eprintln!("Huldra sample missing — skipping");
+            return;
+        };
+        let run = |data: Vec<u8>| {
+            let mut sink = crate::io::MemSink::new();
+            let opts = ConvertOptions::default();
+            let report = crate::convert(Box::new(data), &mut sink, &opts, &mut |_p| {}).unwrap();
+            (report.filemeta.len(), report.warnings)
+        };
+        let is_incomplete =
+            |warnings: &[String]| warnings.iter().any(|w| w.contains("incomplete or damaged"));
+
+        let (sites, warnings) = run(data.clone());
+        assert!(sites > 0 && !is_incomplete(&warnings));
+
+        // Cuts at many places before the end marker, so inside every kind of
+        // chunk, and the same files at their full length with zeros after it.
+        let end = data
+            .windows(16)
+            .rposition(|w| w == b"\0\0\0E\0\0\0N\0\0\0D\0\0\0:")
+            .unwrap();
+        for step in 0..200 {
+            let cut = end * step / 199;
+            let (_, warnings) = run(data[..cut].to_vec());
+            assert!(is_incomplete(&warnings), "cut at {cut}");
+            let mut zeros = data[..cut].to_vec();
+            zeros.resize(data.len(), 0);
+            let (_, warnings) = run(zeros);
+            assert!(is_incomplete(&warnings), "zeros from {cut}");
+        }
+        let half = data.len() / 2;
+        assert_eq!(run(data[..half].to_vec()).0, sites);
     }
 
     #[test]
