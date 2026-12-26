@@ -2624,6 +2624,14 @@ export const HOTKEYS: HotkeyDef[] = [
     run: () => assetsActions.setIfcOptions({ recenter: !assetsState.get().ifc.recenter }),
   },
   {
+    id: 'assets.ifc.shareRepeats',
+    category: 'Home',
+    label: 'IFC import: share repeated parts',
+    defaultKeys: 'ALT 1795',
+    description: 'Toggle: store the triangles of identical items once (experimental)',
+    run: () => assetsActions.setIfcOptions({ shareRepeats: !assetsState.get().ifc.shareRepeats }),
+  },
+  {
     id: 'assets.step.pick',
     category: 'Home',
     label: 'STEP import: pick file',

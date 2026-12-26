@@ -1,5 +1,6 @@
 //! `ifc --tdp` against the import in the app: the same converter calls with
-//! the same settings must give the same files, byte for byte.
+//! the same settings must give the same files, byte for byte. Both sides run
+//! natively here; the wasm build rounds differently in the last digit.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ fn samples() -> Vec<PathBuf> {
     paths
 }
 
-fn app_files(input: &Path, split: SplitTier) -> Files {
+fn app_files(input: &Path, split: SplitTier, share_repeats: bool) -> Files {
     let opts = ConvertOptions {
         split,
         source_name: input.file_name().unwrap().to_string_lossy().into_owned(),
@@ -33,7 +34,7 @@ fn app_files(input: &Path, split: SplitTier) -> Files {
     };
     let coarse = RefCell::new(Files::new());
     let out = convert_cooked(&std::fs::read(input).unwrap(), &opts, &|merged, stem| {
-        let (full, small) = cook_merged(to_cooker_model(merged), false, true)?;
+        let (full, small) = cook_merged(to_cooker_model(merged, share_repeats), false, true)?;
         let name = format!("{stem}.coarse.tdp");
         coarse.borrow_mut().push((name, small.unwrap()));
         Ok(full)
@@ -50,14 +51,15 @@ fn app_files(input: &Path, split: SplitTier) -> Files {
     files
 }
 
-fn cli_files(input: &Path, split: &str, dir: &Path) -> Files {
+fn cli_files(input: &Path, options: &[&str], dir: &Path) -> Files {
     let _ = std::fs::remove_dir_all(dir);
     let run = Command::new(env!("CARGO_BIN_EXE_ifc"))
         .arg("-i")
         .arg(input)
         .arg("-o")
         .arg(dir)
-        .args(["--tdp", "--coarse", "--split", split])
+        .args(["--tdp", "--coarse"])
+        .args(options)
         .output()
         .unwrap();
     assert!(run.status.success(), "{}: {run:?}", input.display());
@@ -83,11 +85,17 @@ fn the_files_are_the_ones_the_app_makes() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ifc_same_as_app");
     let mut cooked = 0;
     for input in &samples {
-        for (split, name) in [(SplitTier::None, "none"), (SplitTier::Storey, "storey")] {
-            let (app, cli) = (app_files(input, split), cli_files(input, name, &dir));
+        let runs: [(SplitTier, bool, &[&str]); 3] = [
+            (SplitTier::None, false, &[]),
+            (SplitTier::None, true, &["--share-repeats"]),
+            (SplitTier::Storey, false, &["--split", "storey"]),
+        ];
+        for (split, share, options) in runs {
+            let app = app_files(input, split, share);
+            let cli = cli_files(input, options, &dir);
             let names = |f: &Files| f.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
-            assert_eq!(names(&app), names(&cli), "{} {name}", input.display());
-            assert!(app == cli, "{} {name}: bytes differ", input.display());
+            assert_eq!(names(&app), names(&cli), "{} {options:?}", input.display());
+            assert!(app == cli, "{} {options:?}: bytes", input.display());
             cooked += cli.len();
         }
     }

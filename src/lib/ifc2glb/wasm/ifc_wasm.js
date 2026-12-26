@@ -149,6 +149,14 @@ export class Options {
         wasm.options_set_recenter(this.__wbg_ptr, v);
     }
     /**
+     * Store the triangles of items that are copies of each other once
+     * (`.tdp` format v11); only `convert_ifc_tdp` looks at it.
+     * @param {boolean} v
+     */
+    set share_repeats(v) {
+        wasm.options_set_share_repeats(this.__wbg_ptr, v);
+    }
+    /**
      * @param {string} v
      */
     set source_name(v) {

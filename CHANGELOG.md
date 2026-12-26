@@ -31,10 +31,18 @@ Entries from before the stable pilot (0.26.1) have been removed.
   names instead of GLB names.
 
   The STEP and IFC command line tools can now write `.tdp` files too (`--tdp`,
-  with `--coarse` for the simplified variants), the same bytes as an import in
-  the app with the same settings. The STEP tool can also share repeated parts
-  (`--share-repeats`); IFC has no sharing yet, neither here nor in the app.
-  GLB output is unchanged.
+  with `--coarse` for the simplified variants), the same as an import in the
+  app with the same settings (IFC: apart from rounding in the last digit, since
+  its library calculates slightly differently in the browser). Both can also share repeated parts
+  (`--share-repeats`). GLB output is unchanged.
+
+  "Share repeated parts" (experimental, off by default; hotkey ALT 1795) now
+  also for IFC imports. Repeats are found by comparing the triangles, because
+  many programs write every item out in full instead of marking it as a copy.
+  A shared item is less than half a millimetre from where it was. The IFC
+  sample great-court-roof goes from 2.23 to 1.20 MB; files whose items are all
+  different, or that hold a few very large items, gain nothing. All wasm
+  modules with the cooker in them were rebuilt.
 
   Coarse files get the right name when a model is split: with two IFC storeys
   of the same name, or RVM split below site level, the coarse file was named

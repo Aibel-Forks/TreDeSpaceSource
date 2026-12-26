@@ -38,6 +38,11 @@ struct Args {
     #[arg(long, requires = "tdp")]
     coarse: bool,
 
+    /// With `--tdp`: store the triangles of items that are copies of each
+    /// other once (the import option "Share repeated parts", experimental).
+    #[arg(long = "share-repeats", requires = "tdp")]
+    share_repeats: bool,
+
     /// Split into separate files by spatial tier: `none`, `site`, `building`, `storey`.
     #[arg(long, default_value = "none")]
     split: String,
@@ -122,7 +127,11 @@ fn run(args: &Args) -> Result<(), String> {
 
     let out = if args.tdp {
         convert_cooked_owned(bytes, &opts, &mut |_| {}, &|merged, stem| {
-            let (full, coarse) = cook_merged(to_cooker_model(merged), false, args.coarse)?;
+            let (full, coarse) = cook_merged(
+                to_cooker_model(merged, args.share_repeats),
+                false,
+                args.coarse,
+            )?;
             if let Some(bytes) = coarse {
                 write_output(&args.output, &format!("{stem}.coarse.tdp"), &bytes)?;
             }

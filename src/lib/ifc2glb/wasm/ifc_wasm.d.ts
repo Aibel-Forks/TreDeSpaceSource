@@ -45,6 +45,11 @@ export class Options {
      */
     set quality(value: string);
     set recenter(value: boolean);
+    /**
+     * Store the triangles of items that are copies of each other once
+     * (`.tdp` format v11); only `convert_ifc_tdp` looks at it.
+     */
+    set share_repeats(value: boolean);
     set source_name(value: string);
     /**
      * `"skip"` | `"include"` | `"separate"`.
@@ -114,6 +119,7 @@ export interface InitOutput {
     readonly options_set_openings: (a: number, b: number, c: number) => void;
     readonly options_set_quality: (a: number, b: number, c: number) => void;
     readonly options_set_recenter: (a: number, b: number) => void;
+    readonly options_set_share_repeats: (a: number, b: number) => void;
     readonly options_set_source_name: (a: number, b: number, c: number) => void;
     readonly options_set_spaces: (a: number, b: number, c: number) => void;
     readonly options_set_split: (a: number, b: number, c: number) => void;

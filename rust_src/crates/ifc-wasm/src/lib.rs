@@ -33,6 +33,7 @@ pub struct Options {
     spaces: Spaces,
     openings: Openings,
     recenter: bool,
+    share_repeats: bool,
     source_name: String,
 }
 
@@ -47,6 +48,7 @@ impl Options {
             spaces: Spaces::Skip,
             openings: Openings::Skip,
             recenter: true,
+            share_repeats: false,
             source_name: "model.ifc".to_string(),
         }
     }
@@ -89,6 +91,12 @@ impl Options {
     #[wasm_bindgen(setter)]
     pub fn set_recenter(&mut self, v: bool) {
         self.recenter = v;
+    }
+    /// Store the triangles of items that are copies of each other once
+    /// (`.tdp` format v11); only `convert_ifc_tdp` looks at it.
+    #[wasm_bindgen(setter)]
+    pub fn set_share_repeats(&mut self, v: bool) {
+        self.share_repeats = v;
     }
     #[wasm_bindgen(setter)]
     pub fn set_source_name(&mut self, v: String) {
@@ -254,7 +262,8 @@ pub fn convert_ifc_tdp(
         &mut |frac| report(frac),
         &|merged, stem| {
             report(0.95);
-            let (full, coarse) = cook_merged(to_cooker_model(merged), compute_normals, coarsen)?;
+            let model = to_cooker_model(merged, opts.share_repeats);
+            let (full, coarse) = cook_merged(model, compute_normals, coarsen)?;
             if let Some(c) = coarse {
                 coarse_by_stem.borrow_mut().push((stem.to_string(), c));
             }
@@ -300,7 +309,15 @@ pub fn convert_ifc_tdp(
 /// positions (see [`ifc_core::glb::MergedNodeData`]) — what the cooker's
 /// `[x, -z, y]` turns a GLB's Y-up `[x, z, -y]` back into, bit for bit — so
 /// both paths cook identical bytes.
-pub fn to_cooker_model(merged: ifc_core::glb::MergedData) -> cooker_core::MergedModel {
+///
+/// With `share_repeats` the items that are copies of each other are looked up,
+/// so the cooker stores their triangles once (format v11). They are found by
+/// comparing triangles: IFC does say which items are instances of one shape,
+/// but many exporters write every item out in full.
+pub fn to_cooker_model(
+    merged: ifc_core::glb::MergedData,
+    share_repeats: bool,
+) -> cooker_core::MergedModel {
     let nodes = merged
         .nodes
         .into_iter()
@@ -328,11 +345,15 @@ pub fn to_cooker_model(merged: ifc_core::glb::MergedData) -> cooker_core::Merged
             parent_id: parent,
         })
         .collect();
-    cooker_core::MergedModel {
+    let mut model = cooker_core::MergedModel {
         nodes,
         hierarchy,
         placements: Vec::new(),
+    };
+    if share_repeats {
+        model.placements = cooker_core::find_copies(&model.nodes);
     }
+    model
 }
 
 /// Cook a merged model into the full `.tdp` (and, when asked, the coarse

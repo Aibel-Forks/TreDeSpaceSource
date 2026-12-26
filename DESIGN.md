@@ -544,7 +544,7 @@ own. Key facts, kept here so the port history isn't lost:
   xyzw, translation) in item order, meshopt-compressed like the geometry
   streams (to about 15 B on real projects); a placed item keeps its own draw range with
   zero triangles, so every other table equals the v9 file's. Only written when
-  something is shared, by the RVM, NWD and STEP import options. See "Item-level
+  something is shared, by the RVM, NWD, STEP and IFC import options. See "Item-level
   instancing". (v10, never released, had the table uncompressed and the
   library's colour-group index in the last header field; both readers still
   take it.)
@@ -2283,10 +2283,10 @@ download/storage format if network size ever matters (bake it out at cook
 time), noting the baked-out result inherits the per-primitive item
 granularity and its worse meshlet fill.
 
-## Item-level instancing (CADM v11, RVM / NWD / STEP, experimental)
+## Item-level instancing (CADM v11, experimental)
 
 Repeated whole items share vertex and index bytes; nothing else changes. Off by
-default: Import Manager → RVM, NWD or STEP → "Share repeated parts". Its difference from the
+default: Import Manager → RVM, NWD, STEP or IFC → "Share repeated parts". Its difference from the
 rejected experiment above is that items are never split, so meshlet count, fill
 and draw work are those of the unshared file.
 
@@ -2312,6 +2312,14 @@ and draw work are those of the unshared file.
     is the one way the picture differs from an unshared import, and measured
     against the unwelded file it is for the better: small parts the grid
     removes at some places are kept at all of them.
+  - **IFC** (`cooker-core/src/copies.rs`): the triangles themselves are compared.
+    ifc-lite tags every mesh with its source shape, but only instances of one
+    `IfcRepresentationMap` and solids with bit-equal local geometry get the
+    same tag; exporters that write each item out in its own coordinates get
+    none (0 of 5,178 roof members in great-court-roof.ifc, where most repeat).
+    Copies are tessellated in the same order, so corner distances from the mean
+    corner find them (0.2 mm) and two corners give the turn. Knows nothing of
+    IFC, so any importer can use it; NWD's re-baked meshes are a candidate.
 - **Cooker** (`cooker-core/src/share.rs`) runs after all tables and bounds are
   made. It trusts no match: each copy is compared corner by corner with the
   shape (2 mm), because equal parameters can tessellate differently (caps
@@ -2340,6 +2348,8 @@ and draw work are those of the unshared file.
 - **NWD samples**, `.tdp` bytes at the app's defaults: Huldra_Asbuilt (183,219
   items) 100.1 → 56.3 MB with 134,127 items placed; the Revit samples
   Structural 7.4 → 1.3 MB and Architectural 4.4 → 1.9 MB.
+- **IFC samples**: great-court-roof 2.23 → 1.20 MB (4,487 of 5,178 items
+  placed), Infra-Bridge 0.16 → 0.06 MB, at most 0.42 mm off.
 
 - **Large RVM projects** (five files, 8.1 GB of RVM, 3.9 million items, 87 %
   placed): full files 1,512 → 888 MB, coarse files 509 → 514 MB. Storing the
@@ -2350,9 +2360,11 @@ and draw work are those of the unshared file.
   --coarse --share-repeats`. STEP: `-p step-cli -- <file.step> -o <file.tdp>
   --tdp --coarse --share-repeats --cleanup-position` (position cleanup is on by
   default in the app, off in the tool). IFC: `-p ifc-cli -- -i <file.ifc> -o
-  <dir> --tdp --coarse`, without sharing. All four go through the bridge and
+  <dir> --tdp --coarse --share-repeats`. All four go through the bridge and
   cook options of the wasm crates, which is why they depend on them; `tests/tdp.rs`
-  of the STEP and IFC tools holds them to the app's bytes.
+  of the STEP and IFC tools holds them to the bytes of the app's code run
+  natively. In the browser STEP gives those bytes too; IFC differs by about
+  1e-7 m, from ifc-lite's arithmetic in wasm.
 
 ### Report
 
@@ -2384,7 +2396,7 @@ arguments lists every option).
 - **Huldra samples** (22,605 items, 1 mm): 45 % of the geometry bytes, 34 % of
   geometry + meshlet records. Sharing across zones adds 0.1 points. One small
   platform — not a basis for a decision.
-- NWD, STEP and IFC are not covered by the report. IFC does not share repeats.
+- NWD, STEP and IFC are not covered by the report.
 
 ## VRAM budget & residency — LIVE (v2, 2026-09)
 

@@ -117,6 +117,13 @@ export function IfcSection() {
               checked={ifc.recenter}
               onChange={(v) => act.setIfcOptions({ recenter: v })}
             />
+            <Checkbox
+              label="Share repeated parts (experimental)"
+              shortcut="assets.ifc.shareRepeats"
+              tooltip="Store the triangles of identical items once instead of per item — less GPU memory and smaller files, same picture"
+              checked={ifc.shareRepeats}
+              onChange={(v) => act.setIfcOptions({ shareRepeats: v })}
+            />
             <div className="flex gap-2">
               <Button
                 icon={<IconUpload size={14} />}

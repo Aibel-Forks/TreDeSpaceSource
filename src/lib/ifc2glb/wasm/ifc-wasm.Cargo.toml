@@ -25,3 +25,7 @@ rayon-core = { version = "1", features = ["web_spin_lock"] }
 [dev-dependencies]
 # byte-parity test: GLB path vs direct path (tests/direct_cook.rs)
 cooker-core = { path = "../cooker-core" }
+# tests/share_repeats.rs reads the cooked file back
+cad-format = { path = "../cad-format" }
+meshopt = { path = "../meshopt" }
+bytemuck.workspace = true

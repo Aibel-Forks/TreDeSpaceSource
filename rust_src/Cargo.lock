@@ -689,10 +689,13 @@ dependencies = [
 name = "ifc-wasm"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "cad-format",
  "console_error_panic_hook",
  "cooker-core",
  "ifc-core",
  "js-sys",
+ "meshopt 0.7.0",
  "rayon-core",
  "wasm-bindgen",
 ]

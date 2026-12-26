@@ -19,6 +19,7 @@ export interface IfcOptions {
   spaces: string; // 'skip' | 'include' | 'separate'
   openings: string; // 'skip' | 'include' | 'separate'
   recenter: boolean;
+  shareRepeats: boolean; // triangles of identical items stored once (CADM v11)
 }
 
 export interface IfcOutput {
@@ -48,6 +49,7 @@ const api = {
     o.spaces = opts.spaces;
     o.openings = opts.openings;
     o.recenter = opts.recenter;
+    o.share_repeats = opts.shareRepeats;
     o.source_name = sourceName;
 
     // compute_normals=false / coarsen=true — the same flags the cooker worker

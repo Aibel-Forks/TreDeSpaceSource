@@ -6,6 +6,7 @@
 //! wasm cooker (cooker-wasm) and the converters' wasm and CLI crates wrap it.
 
 pub mod cook;
+pub mod copies;
 pub mod flat;
 pub mod glb;
 pub mod share;
@@ -17,6 +18,7 @@ pub use cook::{
     CookProgress, MergedHierarchyEntry, MergedModel, MergedNode, MergedPlacement,
     MergedRange,
 };
+pub use copies::find_copies;
 pub use flat::model_from_flat;
 pub use share::PlacementEntry;
 pub use tdp::{coarsen_tdp, coarsen_tdp_with_progress};

@@ -57,7 +57,7 @@ fn direct_cook_matches_glb_cook() {
         }
 
         let direct = convert_cooked(&bytes, &opts, &|merged, _stem| {
-            cook_model(to_cooker_model(merged), OPTS)
+            cook_model(to_cooker_model(merged, false), OPTS)
                 .map(|o| o.bytes)
                 .map_err(|e| e.to_string())
         })

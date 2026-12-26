@@ -18,6 +18,7 @@ export const options_set_mode: (a: number, b: number, c: number) => void;
 export const options_set_openings: (a: number, b: number, c: number) => void;
 export const options_set_quality: (a: number, b: number, c: number) => void;
 export const options_set_recenter: (a: number, b: number) => void;
+export const options_set_share_repeats: (a: number, b: number) => void;
 export const options_set_source_name: (a: number, b: number, c: number) => void;
 export const options_set_spaces: (a: number, b: number, c: number) => void;
 export const options_set_split: (a: number, b: number, c: number) => void;

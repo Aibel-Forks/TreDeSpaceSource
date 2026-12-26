@@ -159,6 +159,8 @@ export interface IfcImportOptions {
   /** Recenter the model on its bounding box (off by default: the model
    *  keeps the file's coordinates, so it lines up with other models). */
   recenter: boolean;
+  /** Store the triangles of repeated items once (CADM v11, experimental). */
+  shareRepeats: boolean;
 }
 
 export interface NwdImportOptions {
@@ -242,7 +244,7 @@ export const assetsState = createStore<AssetsState>({
   selected: {},
   extraFolders: {},
   rvm: { level: 0, tolerance: 0.01, includeLines: false, lineWidth: 0.005, alignElements: false, shareRepeats: false },
-  ifc: { split: 'none', quality: 'medium', spaces: 'skip', openings: 'skip', recenter: false },
+  ifc: { split: 'none', quality: 'medium', spaces: 'skip', openings: 'skip', recenter: false, shareRepeats: false },
   step: { deflectionMm: 1.0, maxAngleDeg: 25.0, cleanup: true, workers: stepWorkerDefault(), shareRepeats: false },
   nwd: {
     normals: false,
